@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 import auth
 import config
 import sse
+from alerts import AlertEngine
 from bridge import Bridge
 from devices import Registry
 from ingest import Ingest
@@ -40,8 +41,20 @@ bridge = Bridge(config.MQTT_HOST, config.MQTT_PORT, config.MQTT_USER, config.MQT
                 config.TOPIC_PREFIX, ingest.handle)
 broadcaster = sse.Broadcaster()
 watcher = sse.StatusWatcher(registry, broadcaster)
-ingest.reading_hooks += [sse.ReadingRelay(broadcaster), watcher.on_reading]
+alert_engine = AlertEngine(store, on_alert=lambda a: broadcaster.publish("alert", a))
+ingest.reading_hooks += [sse.ReadingRelay(broadcaster), watcher.on_reading, alert_engine.on_reading]
 ingest.status_hooks.append(watcher.check)
+
+
+async def ticker(interval: float = 1.0):
+    """시간이 흐르는 것만으로 바뀌는 판정: stale(메시지가 안 옴) · door_open_long(열린 채 120초)."""
+    while True:
+        for fn in (watcher.check, alert_engine.tick):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001 — 한 번 실패해도 다음 주기는 돌아야 한다
+                log.exception("주기 작업 실패: %s", fn)
+        await asyncio.sleep(interval)                # 이벤트 루프를 막지 않는 대기
 
 
 @asynccontextmanager
@@ -51,9 +64,9 @@ async def lifespan(_app: FastAPI):
     broadcaster.bind(asyncio.get_running_loop())     # 다른 스레드가 이 루프로 이벤트를 넘길 수 있게
     store.start()
     bridge.start()
-    status_task = asyncio.create_task(watcher.run())
+    tick_task = asyncio.create_task(ticker())
     yield
-    status_task.cancel()
+    tick_task.cancel()
     bridge.stop()
     store.stop()
 
@@ -125,6 +138,15 @@ def list_readings(device_id: str = Query(min_length=1),
     return {"items": items, "next": encode_cursor(rows[-1][0]) if more else None}
 
 
+@api.get("/alerts")
+def list_alerts(frm: int | None = Query(None, alias="from"),
+                to: int | None = Query(None),
+                limit: int = Query(1000, ge=1, le=10000),
+                _user: dict = Depends(auth.current_user)):
+    """from/to 는 created_at(epoch ms) 기준. 최신순. limit 은 계약 외 선택 파라미터."""
+    return {"items": store.alerts(frm, to, limit)}
+
+
 @api.get("/events")
 async def events(_user: dict = Depends(auth.sse_user)):
     """SSE. EventSource 는 헤더를 못 붙이므로 ?token= 쿼리로만 인증한다.
@@ -141,7 +163,8 @@ async def events(_user: dict = Depends(auth.sse_user)):
 def stats(_user: dict = Depends(auth.current_user)):
     """(계약 외 추가) 수신 · 저장 · 중복 · 버린 메시지 개수. 장애 진단과 대시보드용."""
     return {"mqtt_connected": bridge.connected, "db_written": store.written,
-            "sse_clients": len(broadcaster.clients), "sse_dropped": broadcaster.dropped, **ingest.stats()}
+            "sse_clients": len(broadcaster.clients), "sse_dropped": broadcaster.dropped,
+            "alerts_created": alert_engine.created, **ingest.stats()}
 
 
 app.include_router(api)

@@ -118,11 +118,3 @@ class StatusWatcher:
 
     def on_reading(self, r: dict):
         self.check(r["device_id"])
-
-    async def run(self, interval: float = 1.0):
-        while True:
-            try:
-                self.check()
-            except Exception:  # noqa: BLE001
-                log.exception("상태 계산 실패")
-            await asyncio.sleep(interval)

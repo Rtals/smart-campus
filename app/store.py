@@ -36,8 +36,20 @@ CREATE TABLE IF NOT EXISTS readings_archive (
     data        TEXT    NOT NULL,
     archived_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS alerts (
+    alert_id    TEXT    PRIMARY KEY,
+    type        TEXT    NOT NULL,
+    device_id   TEXT    NOT NULL,
+    room        TEXT    NOT NULL,
+    started_at  INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL,
+    message     TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS alerts_created ON alerts(created_at);
 """
-ARCHIVE = "archive"
+# 쓰기 큐 항목 종류 — 하나의 큐로 보내 순서를 지킨다
+READING, ARCHIVE, ALERT = "reading", "archive", "alert"
+ALERT_FIELDS = ("alert_id", "type", "device_id", "room", "started_at", "created_at", "message")
 
 
 class Store:
@@ -68,11 +80,14 @@ class Store:
     # ---------- 쓰기 ----------
     def add_reading(self, device_id: str, seq: int, ts: int, received_at: int, data: dict):
         """다른 스레드(MQTT 수신)에서 호출. 큐에 넣기만 하고 바로 돌아온다."""
-        self.q.put((device_id, seq, ts, received_at, json.dumps(data, separators=(",", ":"))))
+        self.q.put((READING, (device_id, seq, ts, received_at, json.dumps(data, separators=(",", ":")))))
 
     def archive_device(self, device_id: str, now_ms: int):
         """기기 재시작 감지 시 호출. 같은 큐로 보내므로 이후에 넣은 새 데이터보다 먼저 처리된다."""
-        self.q.put((ARCHIVE, device_id, now_ms))
+        self.q.put((ARCHIVE, (device_id, now_ms)))
+
+    def add_alert(self, alert: dict):
+        self.q.put((ALERT, tuple(alert[k] for k in ALERT_FIELDS)))
 
     def _writer(self):
         conn = self._connect()
@@ -89,13 +104,17 @@ class Store:
             try:
                 with conn:                       # 묶음 하나 = 트랜잭션 하나
                     rows = []
-                    for it in items:
-                        if it[0] == ARCHIVE:
-                            self._insert(conn, rows)
-                            rows = []
-                            self._archive(conn, it[1], it[2])
-                        else:
-                            rows.append(it)
+                    for kind, payload in items:
+                        if kind == READING:
+                            rows.append(payload)
+                            continue
+                        self._insert(conn, rows)  # 앞에 쌓인 측정값을 먼저 넣어 순서를 지킨다
+                        rows = []
+                        if kind == ARCHIVE:
+                            self._archive(conn, *payload)
+                        elif kind == ALERT:
+                            conn.execute(f"INSERT OR IGNORE INTO alerts({','.join(ALERT_FIELDS)}) "
+                                         f"VALUES ({','.join('?' * len(ALERT_FIELDS))})", payload)
                     self._insert(conn, rows)
             except sqlite3.Error:
                 log.exception("저장 실패 (%d건)", len(items))
@@ -145,3 +164,17 @@ class Store:
         sql += " ORDER BY seq LIMIT ?"
         args.append(limit + 1)
         return self._query(sql, args)
+
+    def alerts(self, frm: int | None, to: int | None, limit: int) -> list[dict]:
+        """created_at 기준 범위, 최신순."""
+        sql = f"SELECT {','.join(ALERT_FIELDS)} FROM alerts WHERE 1=1"
+        args: list = []
+        if frm is not None:
+            sql += " AND created_at >= ?"
+            args.append(frm)
+        if to is not None:
+            sql += " AND created_at <= ?"
+            args.append(to)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        args.append(limit)
+        return [dict(zip(ALERT_FIELDS, r)) for r in self._query(sql, args)]
