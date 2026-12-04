@@ -11,6 +11,7 @@ import threading
 from collections import Counter
 
 import validate
+from devices import DUP, RESET
 
 log = logging.getLogger("ingest")
 
@@ -72,9 +73,13 @@ class Ingest:
             self._count(err, invalid=True)
             self.registry.touch(device_id, kind, room, recv_ms)
             return
-        if not self.registry.accept_reading(device_id, kind, room, msg["seq"], recv_ms):
+        verdict = self.registry.accept_reading(device_id, kind, room, msg["seq"], recv_ms)
+        if verdict == DUP:
             self._count("duplicate")
             return
+        if verdict == RESET:
+            self._count("seq_reset")
+            self.store.archive_device(device_id, recv_ms)
         self._count("stored")
         reading = {"device_id": device_id, "type": kind, "room": room, "seq": msg["seq"],
                    "ts": msg["ts"], "received_at": recv_ms, "data": msg["data"]}

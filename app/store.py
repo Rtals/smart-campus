@@ -26,7 +26,18 @@ CREATE TABLE IF NOT EXISTS readings (
     data        TEXT    NOT NULL,
     PRIMARY KEY (device_id, seq)
 ) WITHOUT ROWID;
+-- 기기가 재시작해 seq 를 1부터 다시 세면, 그 기기의 이전 데이터를 여기로 옮긴다
+-- (readings 에서는 같은 (device_id, seq) 가 한 번만 나와야 하므로)
+CREATE TABLE IF NOT EXISTS readings_archive (
+    device_id   TEXT    NOT NULL,
+    seq         INTEGER NOT NULL,
+    ts          INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    data        TEXT    NOT NULL,
+    archived_at INTEGER NOT NULL
+);
 """
+ARCHIVE = "archive"
 
 
 class Store:
@@ -59,27 +70,49 @@ class Store:
         """다른 스레드(MQTT 수신)에서 호출. 큐에 넣기만 하고 바로 돌아온다."""
         self.q.put((device_id, seq, ts, received_at, json.dumps(data, separators=(",", ":"))))
 
+    def archive_device(self, device_id: str, now_ms: int):
+        """기기 재시작 감지 시 호출. 같은 큐로 보내므로 이후에 넣은 새 데이터보다 먼저 처리된다."""
+        self.q.put((ARCHIVE, device_id, now_ms))
+
     def _writer(self):
         conn = self._connect()
         while not self.stop_evt.is_set() or not self.q.empty():
-            rows = []
+            items = []
             try:
-                rows.append(self.q.get(timeout=FLUSH_S))
-                while len(rows) < BATCH_MAX:
-                    rows.append(self.q.get_nowait())
+                items.append(self.q.get(timeout=FLUSH_S))
+                while len(items) < BATCH_MAX:
+                    items.append(self.q.get_nowait())
             except queue.Empty:
                 pass
-            if not rows:
+            if not items:
                 continue
             try:
-                with conn:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO readings(device_id, seq, ts, received_at, data) VALUES (?,?,?,?,?)",
-                        rows)
-                self.written += len(rows)
+                with conn:                       # 묶음 하나 = 트랜잭션 하나
+                    rows = []
+                    for it in items:
+                        if it[0] == ARCHIVE:
+                            self._insert(conn, rows)
+                            rows = []
+                            self._archive(conn, it[1], it[2])
+                        else:
+                            rows.append(it)
+                    self._insert(conn, rows)
             except sqlite3.Error:
-                log.exception("readings 저장 실패 (%d건)", len(rows))
+                log.exception("저장 실패 (%d건)", len(items))
         conn.close()
+
+    def _insert(self, conn, rows):
+        if rows:
+            conn.executemany(
+                "INSERT OR IGNORE INTO readings(device_id, seq, ts, received_at, data) VALUES (?,?,?,?,?)", rows)
+            self.written += len(rows)
+
+    @staticmethod
+    def _archive(conn, device_id: str, now_ms: int):
+        conn.execute("INSERT INTO readings_archive SELECT device_id, seq, ts, received_at, data, ? "
+                     "FROM readings WHERE device_id=?", (now_ms, device_id))
+        n = conn.execute("DELETE FROM readings WHERE device_id=?", (device_id,)).rowcount
+        log.warning("%s: seq 재시작 감지 → 이전 데이터 %d건을 readings_archive 로 이동", device_id, n)
 
     # ---------- 읽기 ----------
     def _query(self, sql: str, args=()) -> list:

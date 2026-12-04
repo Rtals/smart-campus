@@ -9,6 +9,7 @@ API 라우트를 먼저 등록하고, 정적 파일은 맨 마지막에 "/" 로 
   ingest   : MQTT 메시지 분류 · 검증 · 저장
   bridge   : paho MQTT 클라이언트 (구독 · 명령 발행)
 """
+import asyncio
 import base64
 import binascii
 import json
@@ -18,10 +19,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import auth
 import config
+import sse
 from bridge import Bridge
 from devices import Registry
 from ingest import Ingest
@@ -35,15 +38,22 @@ registry = Registry(store.max_seqs())
 ingest = Ingest(config.TOPIC_PREFIX, registry, store)
 bridge = Bridge(config.MQTT_HOST, config.MQTT_PORT, config.MQTT_USER, config.MQTT_PW,
                 config.TOPIC_PREFIX, ingest.handle)
+broadcaster = sse.Broadcaster()
+watcher = sse.StatusWatcher(registry, broadcaster)
+ingest.reading_hooks += [sse.ReadingRelay(broadcaster), watcher.on_reading]
+ingest.status_hooks.append(watcher.check)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     if not config.TOPIC_PREFIX:
         log.error("TOPIC_PREFIX 가 비어 있다 — compose.yaml 의 app 환경 변수를 확인")
+    broadcaster.bind(asyncio.get_running_loop())     # 다른 스레드가 이 루프로 이벤트를 넘길 수 있게
     store.start()
     bridge.start()
+    status_task = asyncio.create_task(watcher.run())
     yield
+    status_task.cancel()
     bridge.stop()
     store.stop()
 
@@ -115,10 +125,23 @@ def list_readings(device_id: str = Query(min_length=1),
     return {"items": items, "next": encode_cursor(rows[-1][0]) if more else None}
 
 
+@api.get("/events")
+async def events(_user: dict = Depends(auth.sse_user)):
+    """SSE. EventSource 는 헤더를 못 붙이므로 ?token= 쿼리로만 인증한다.
+    연결 직후 모든 기기의 현재 상태를 status 이벤트로 한 번 보내고, 이후 변화를 밀어 준다."""
+    q = broadcaster.subscribe()
+    initial = [sse.frame("status", {"device_id": d["device_id"], "status": d["status"], "type": d["type"],
+                                    "room": d["room"], "last_seen": d["last_seen"]})
+               for d in registry.snapshot(now_ms())]
+    return StreamingResponse(broadcaster.stream(q, initial), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 @api.get("/stats")
 def stats(_user: dict = Depends(auth.current_user)):
     """(계약 외 추가) 수신 · 저장 · 중복 · 버린 메시지 개수. 장애 진단과 대시보드용."""
-    return {"mqtt_connected": bridge.connected, "db_written": store.written, **ingest.stats()}
+    return {"mqtt_connected": bridge.connected, "db_written": store.written,
+            "sse_clients": len(broadcaster.clients), "sse_dropped": broadcaster.dropped, **ingest.stats()}
 
 
 app.include_router(api)
