@@ -41,6 +41,8 @@ services:
     ports: ["8000:8000"]                                   # 호스트에 여는 유일한 포트
     environment:
       STUDENT_ID: "202201650"
+      TOPIC_PREFIX: "inu/s0bba"                            # sim 시작 화면의 prefix (채점 때도 같음)
+      MQTT_HOST: mosquitto                                 # 서비스 이름으로 접속 (localhost 아님)
       MQTT_USER: bridge
       MQTT_PW:   "${BRIDGE_PW:-bridge-dev-pass}"
       JWT_SECRET: "${JWT_SECRET:-}"                        # 비우면 앱이 무작위로 만든다
