@@ -9,11 +9,15 @@ API 라우트를 먼저 등록하고, 정적 파일은 맨 마지막에 "/" 로 
   ingest   : MQTT 메시지 분류 · 검증 · 저장
   bridge   : paho MQTT 클라이언트 (구독 · 명령 발행)
 """
+import base64
+import binascii
+import json
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 
 import auth
@@ -65,6 +69,50 @@ def login(body: auth.LoginBody):
 def me(user: dict = Depends(auth.current_user)):
     """(계약 외 추가) 대시보드가 내 역할을 확인하는 용도."""
     return {"username": user["sub"], "role": user["role"]}
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+@api.get("/devices")
+def list_devices(_user: dict = Depends(auth.current_user)):
+    """시뮬레이터의 모든 기기 (status 토픽만 온 기기 포함)."""
+    return registry.snapshot(now_ms())
+
+
+def encode_cursor(seq) -> str:
+    return base64.urlsafe_b64encode(f"s:{seq}".encode()).decode().rstrip("=")
+
+
+def decode_cursor(cursor: str):
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
+        tag, _, val = raw.partition(":")
+        if tag != "s":
+            raise ValueError
+        return float(val) if "." in val else int(val)
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        raise HTTPException(422, "invalid cursor") from None
+
+
+@api.get("/readings")
+def list_readings(device_id: str = Query(min_length=1),
+                  frm: int | None = Query(None, alias="from"),
+                  to: int | None = Query(None),
+                  limit: int = Query(1000, ge=1, le=10000),
+                  cursor: str | None = Query(None),
+                  _user: dict = Depends(auth.current_user)):
+    """seq 오름차순 페이지. from/to 는 서버 수신 시각(received_at, epoch ms) 기준."""
+    after = decode_cursor(cursor) if cursor else None
+    if registry.get(device_id, now_ms()) is None and not store.has_device(device_id):
+        raise HTTPException(404, "unknown device")
+    rows = store.readings(device_id, after, frm, to, limit)
+    more = len(rows) > limit
+    rows = rows[:limit]
+    items = [{"device_id": device_id, "seq": seq, "ts": ts, "received_at": rcv, "data": json.loads(data)}
+             for seq, ts, rcv, data in rows]
+    return {"items": items, "next": encode_cursor(rows[-1][0]) if more else None}
 
 
 @api.get("/stats")
