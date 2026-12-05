@@ -46,10 +46,26 @@ CREATE TABLE IF NOT EXISTS alerts (
     message     TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS alerts_created ON alerts(created_at);
+-- 환기장치 명령 이력 (누가 · 언제 · 결과). late_ack_at = 응답을 끝낸 뒤에 도착한 ack 시각
+CREATE TABLE IF NOT EXISTS commands (
+    cmd_id          TEXT    PRIMARY KEY,
+    device_id       TEXT    NOT NULL,
+    action          TEXT    NOT NULL,
+    result          TEXT    NOT NULL,
+    state           TEXT,
+    requested_by    TEXT    NOT NULL,
+    idempotency_key TEXT,
+    created_at      INTEGER NOT NULL,
+    finished_at     INTEGER NOT NULL,
+    retried         INTEGER NOT NULL,
+    late_ack_at     INTEGER
+);
 """
 # 쓰기 큐 항목 종류 — 하나의 큐로 보내 순서를 지킨다
-READING, ARCHIVE, ALERT = "reading", "archive", "alert"
+READING, ARCHIVE, ALERT, COMMAND, LATE_ACK = "reading", "archive", "alert", "command", "late_ack"
 ALERT_FIELDS = ("alert_id", "type", "device_id", "room", "started_at", "created_at", "message")
+COMMAND_FIELDS = ("cmd_id", "device_id", "action", "result", "state", "requested_by", "idempotency_key",
+                  "created_at", "finished_at", "retried")
 
 
 class Store:
@@ -89,6 +105,12 @@ class Store:
     def add_alert(self, alert: dict):
         self.q.put((ALERT, tuple(alert[k] for k in ALERT_FIELDS)))
 
+    def add_command(self, cmd: dict):
+        self.q.put((COMMAND, tuple(cmd[k] for k in COMMAND_FIELDS)))
+
+    def mark_late_ack(self, cmd_id: str, at_ms: int):
+        self.q.put((LATE_ACK, (at_ms, cmd_id)))
+
     def _writer(self):
         conn = self._connect()
         while not self.stop_evt.is_set() or not self.q.empty():
@@ -115,6 +137,12 @@ class Store:
                         elif kind == ALERT:
                             conn.execute(f"INSERT OR IGNORE INTO alerts({','.join(ALERT_FIELDS)}) "
                                          f"VALUES ({','.join('?' * len(ALERT_FIELDS))})", payload)
+                        elif kind == COMMAND:
+                            conn.execute(f"INSERT OR IGNORE INTO commands({','.join(COMMAND_FIELDS)}) "
+                                         f"VALUES ({','.join('?' * len(COMMAND_FIELDS))})", payload)
+                        elif kind == LATE_ACK:
+                            conn.execute("UPDATE commands SET late_ack_at=? WHERE cmd_id=? AND late_ack_at IS NULL",
+                                         payload)
                     self._insert(conn, rows)
             except sqlite3.Error:
                 log.exception("저장 실패 (%d건)", len(items))
@@ -164,6 +192,11 @@ class Store:
         sql += " ORDER BY seq LIMIT ?"
         args.append(limit + 1)
         return self._query(sql, args)
+
+    def commands(self, limit: int) -> list[dict]:
+        cols = COMMAND_FIELDS + ("late_ack_at",)
+        rows = self._query(f"SELECT {','.join(cols)} FROM commands ORDER BY created_at DESC LIMIT ?", (limit,))
+        return [dict(zip(cols, r)) for r in rows]
 
     def alerts(self, frm: int | None, to: int | None, limit: int) -> list[dict]:
         """created_at 기준 범위, 최신순."""

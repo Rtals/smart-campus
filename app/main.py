@@ -18,7 +18,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -27,6 +27,7 @@ import config
 import sse
 from alerts import AlertEngine
 from bridge import Bridge
+from commands import CommandManager
 from devices import Registry
 from ingest import Ingest
 from store import Store
@@ -42,8 +43,11 @@ bridge = Bridge(config.MQTT_HOST, config.MQTT_PORT, config.MQTT_USER, config.MQT
 broadcaster = sse.Broadcaster()
 watcher = sse.StatusWatcher(registry, broadcaster)
 alert_engine = AlertEngine(store, on_alert=lambda a: broadcaster.publish("alert", a))
-ingest.reading_hooks += [sse.ReadingRelay(broadcaster), watcher.on_reading, alert_engine.on_reading]
+cmd_mgr = CommandManager(bridge, registry, store, config.TOPIC_PREFIX)
+ingest.reading_hooks += [sse.ReadingRelay(broadcaster), watcher.on_reading, alert_engine.on_reading,
+                         cmd_mgr.on_reading_threadsafe]
 ingest.status_hooks.append(watcher.check)
+ingest.ack_hooks.append(cmd_mgr.on_ack_threadsafe)
 
 
 async def ticker(interval: float = 1.0):
@@ -61,7 +65,9 @@ async def ticker(interval: float = 1.0):
 async def lifespan(_app: FastAPI):
     if not config.TOPIC_PREFIX:
         log.error("TOPIC_PREFIX 가 비어 있다 — compose.yaml 의 app 환경 변수를 확인")
-    broadcaster.bind(asyncio.get_running_loop())     # 다른 스레드가 이 루프로 이벤트를 넘길 수 있게
+    loop = asyncio.get_running_loop()
+    broadcaster.bind(loop)                           # 다른 스레드가 이 루프로 이벤트를 넘길 수 있게
+    cmd_mgr.bind(loop)
     store.start()
     bridge.start()
     tick_task = asyncio.create_task(ticker())
@@ -147,6 +153,32 @@ def list_alerts(frm: int | None = Query(None, alias="from"),
     return {"items": store.alerts(frm, to, limit)}
 
 
+@api.post("/devices/{device_id}/commands")
+async def send_command(device_id: str, request: Request, user: dict = Depends(auth.require_manager)):
+    """환기장치 on/off (manager 만). 판정 순서: 401 → 403 → 없는 기기 404 → vent 아님 422 → 본문 422.
+    본문은 직접 읽는다 — 모델로 받으면 FastAPI 가 인증보다 본문 파싱을 먼저 해 viewer 에게 422 가 갈 수 있다."""
+    dev = registry.get(device_id, now_ms())
+    if dev is None:
+        raise HTTPException(404, "unknown device")
+    if dev["type"] != "vent":
+        raise HTTPException(422, "only vent devices accept commands")
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(422, "body must be JSON") from None
+    action = body.get("action") if isinstance(body, dict) else None
+    if action not in ("on", "off"):
+        raise HTTPException(422, "action must be 'on' or 'off'")
+    key = request.headers.get("idempotency-key") or None
+    return await cmd_mgr.execute(device_id, dev["room"], action, user["sub"], key)
+
+
+@api.get("/commands")
+def list_commands(limit: int = Query(50, ge=1, le=1000), _user: dict = Depends(auth.current_user)):
+    """(계약 외 추가) 최근 명령 이력. 대시보드 표시용."""
+    return {"items": store.commands(limit)}
+
+
 @api.get("/events")
 async def events(_user: dict = Depends(auth.sse_user)):
     """SSE. EventSource 는 헤더를 못 붙이므로 ?token= 쿼리로만 인증한다.
@@ -164,7 +196,7 @@ def stats(_user: dict = Depends(auth.current_user)):
     """(계약 외 추가) 수신 · 저장 · 중복 · 버린 메시지 개수. 장애 진단과 대시보드용."""
     return {"mqtt_connected": bridge.connected, "db_written": store.written,
             "sse_clients": len(broadcaster.clients), "sse_dropped": broadcaster.dropped,
-            "alerts_created": alert_engine.created, **ingest.stats()}
+            "alerts_created": alert_engine.created, "commands_published": cmd_mgr.sent, **ingest.stats()}
 
 
 app.include_router(api)
