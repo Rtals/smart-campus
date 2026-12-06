@@ -10,7 +10,7 @@
 */
 import * as api from "./api.js";
 import { Chart } from "./chart.js";
-import { TILES, TYPE_NAME, TYPE_ORDER } from "./metrics.js";
+import { ALERT_NAME, TILES, TYPE_NAME, TYPE_ORDER } from "./metrics.js";
 
 const WINDOW_MS = 10 * 60 * 1000;      // 그래프에 보이는 시간
 const IMU_HISTORY_MS = 2 * 60 * 1000;  // imu 는 초당 5건이라 처음 읽는 기록을 줄인다
@@ -58,7 +58,9 @@ const S = {
   devices: new Map(),   // device_id → { device_id, type, room, status, last_seen, data, lastSeq, els }
   series: new Map(),    // "device_id|key" → [{t, v}]  (화면을 다시 만들어도 유지)
   tiles: new Map(),     // "device_id|key" → { el, chart, spec, dev }
-  rooms: new Map(),     // 방 이름 → { tabDot }
+  rooms: new Map(),     // 방 이름 → { tabDot, tabAlert }
+  alerts: new Map(),    // alert_id → 경보 (오늘 것)
+  alertKey: "",         // 지금 경보 중인 기기 목록 (바뀌었을 때만 목록을 다시 그린다)
   activeRoom: null,
   layoutDirty: false,
   ready: false,         // 기록을 다 읽었는가 (그 전의 reading 은 queue 로)
@@ -101,7 +103,9 @@ function upsertDevice(d) {
   let dev = S.devices.get(d.device_id);
   if (!dev) {
     dev = { device_id: d.device_id, type: d.type, room: d.room, status: d.status || "online",
-            last_seen: d.last_seen ?? null, data: null, lastSeq: null, els: {} };
+            last_seen: d.last_seen ?? null, data: null, lastSeq: null, els: {},
+            alert: null,      // 이 기기의 가장 최근 경보
+            lastOver: 0 };    // 경보 조건을 마지막으로 만족한 시각 (서버 수신 시각)
     S.devices.set(d.device_id, dev);
     S.layoutDirty = true;
     return dev;
@@ -124,6 +128,7 @@ function addReading(dev, r) {
   for (const spec of TILES[dev.type] || []) {
     const v = spec.value(r.data);
     if (typeof v !== "number" || !Number.isFinite(v)) continue;
+    if (spec.over && spec.over(v, r.data)) dev.lastOver = Math.max(dev.lastOver, r.received_at);
     const key = tileKey(dev, spec);
     if (!S.series.has(key)) S.series.set(key, []);
     const pts = S.series.get(key);
@@ -172,6 +177,7 @@ function makeTile(dev, spec) {
     h("div", { class: "t-head" },
       h("span", { class: "lbl" }, spec.label),
       h("span", { class: "t-status" }),
+      h("span", { class: "t-alert" }),
       h("span", { class: "grow" }),
       h("i", { class: "dot" }),
       h("code", {}, dev.device_id)),
@@ -189,6 +195,32 @@ function makeTile(dev, spec) {
   return el;
 }
 
+// 탐색기 · 경보 목록의 방 묶음 접기. 꺾쇠를 누르면 접고 펴고, 방 이름 줄을 누르면 그 방을 연다.
+// 접은 방은 localStorage 에 기억한다 (새로고침해도 유지).
+const fold = {
+  tree: new Set(JSON.parse(localStorage.getItem("sc.fold.tree") || "[]")),
+  alerts: new Set(JSON.parse(localStorage.getItem("sc.fold.alerts") || "[]")),
+};
+function toggleFold(kind, room) {
+  const set = fold[kind];
+  set.has(room) ? set.delete(room) : set.add(room);
+  localStorage.setItem(`sc.fold.${kind}`, JSON.stringify([...set]));
+  if (kind === "tree") applyTreeFold(); else renderAlertList();
+}
+/** 접고 펴는 꺾쇠 단추 (펼침 ⌄ / 접힘 ›). 눌러도 방은 열리지 않는다 */
+const foldChev = (kind, room) => h("span", {
+  class: `fold${fold[kind].has(room) ? " shut" : ""}`, title: "접기 / 펴기",
+  onclick: (e) => { e.stopPropagation(); toggleFold(kind, room); },
+});
+
+function applyTreeFold() {
+  for (const li of $$("#tree li")) {
+    const shut = fold.tree.has(li.dataset.room);
+    if (li.classList.contains("room-node")) li.querySelector(".fold").classList.toggle("shut", shut);
+    else li.hidden = shut;
+  }
+}
+
 function buildLayout() {
   S.layoutDirty = false;
   S.tiles.clear();
@@ -204,15 +236,16 @@ function buildLayout() {
   for (const room of rooms) {
     const devs = devicesIn(room);
     const tabDot = h("span", { class: "tab-dot" });
+    const tabAlert = h("span", { class: "tab-alert", title: "경보 진행 중", hidden: "" }, "⚠");
     const headDots = h("span", { class: "dots" });
 
     // 탐색기 트리
     tree.append(h("li", { class: "room-node", dataset: { room }, onclick: () => openRoom(room) },
-      h("span", { class: "chev" }, "▾"), h("span", { class: "ficon" }, "#"), room,
+      foldChev("tree", room), h("span", { class: "ficon" }, "#"), room,
       h("span", { class: "note count" }, `${devs.length}`)));
     for (const dev of devs) {
       dev.els.treeDot = h("i", { class: "dot" });
-      dev.els.treeLi = h("li", { class: "dev" },                // 기기 줄은 표시만 한다 (누를 수 없음)
+      dev.els.treeLi = h("li", { class: "dev", dataset: { room } },              // 기기 줄은 표시만 한다 (누를 수 없음)
         dev.els.treeDot, h("code", {}, dev.device_id), h("span", { class: "note" }, TYPE_NAME[dev.type] || dev.type));
       tree.append(dev.els.treeLi);
       dev.els.headDot = h("i", { class: "dot", title: dev.device_id });
@@ -221,7 +254,7 @@ function buildLayout() {
 
     // 편집기 탭
     tabs.append(h("button", { class: "tab", dataset: { room }, onclick: () => openRoom(room) },
-      h("span", { class: "ficon" }, "#"), room, tabDot));
+      h("span", { class: "ficon" }, "#"), room, tabAlert, tabDot));
 
     // 방 본문: 머리 + 타일
     const tiles = h("div", { class: "tiles" });
@@ -231,8 +264,9 @@ function buildLayout() {
         h("h1", {}, room), h("span", { class: "note" }, `기기 ${devs.length}대`), headDots,
         h("span", { class: "grow" }), h("span", { class: "note room-summary" })),
       tiles));
-    S.rooms.set(room, { tabDot });
+    S.rooms.set(room, { tabDot, tabAlert });
   }
+  applyTreeFold();
   openRoom(S.activeRoom);
   S.devices.forEach(refreshDevice);
 }
@@ -296,7 +330,9 @@ function refreshClocks(now) {
         while (i > 0 && pts[i - 1].v === 1) i--;
         const open = now - pts[i].t;
         el.querySelector(".sub").textContent = `${dur(open)}째 열림`;
-        el.classList.toggle("over", open >= 120 * 1000);   // 계약: 열린 채 120초면 경보 조건
+        const long = open >= 120 * 1000;                   // 계약: 열린 채 120초면 경보 조건
+        el.classList.toggle("over", long);
+        if (long) dev.lastOver = now;
       } else {
         el.querySelector(".sub").textContent = "";
         el.classList.remove("over");
@@ -474,12 +510,115 @@ function brief(r) {
   }
 }
 
+// ---------------------------------------------------------------- 경보
+// 경보는 서버가 낸다 (계약 5절). 화면은 /alerts(오늘 것) + SSE alert 를 받아 목록 · 표시만 한다.
+// "경보 진행 중" = 그 기기에 경보가 있고, 경보 조건을 마지막으로 만족한 지 MERGE_GAP_MS 안.
+// → 계약의 구간 규칙과 같다: 기준 아래로 돌아와도 60초 안에 다시 넘으면 같은 구간이고, 60초가 지나면 구간이 끝난다.
+const MERGE_GAP_MS = 60 * 1000;
+const LIST_REFRESH_MS = 30 * 1000;    // "n분 전" 글자를 이 간격으로 다시 그린다
+let lastListRender = 0;
+
+function todayStart() {
+  const d = new Date(serverNow());
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** 경보 1건을 기억한다. 이미 있는 alert_id 면 false (목록 다시 읽기 · SSE 가 겹쳐도 한 번만) */
+function addAlert(a) {
+  if (S.alerts.has(a.alert_id)) return false;
+  S.alerts.set(a.alert_id, a);
+  const dev = S.devices.get(a.device_id);
+  if (dev && (!dev.alert || a.started_at >= dev.alert.started_at)) dev.alert = a;
+  return true;
+}
+
+async function loadAlerts() {
+  const { items } = await api.get(`/alerts?from=${todayStart()}`);
+  items.forEach(addAlert);
+  renderAlertList();
+  renderAlertMarks();
+}
+
+const isAlerting = (dev, now) => !!dev.alert && now - dev.lastOver <= MERGE_GAP_MS;
+
+/** 타일 테두리 · 탭 ⚠ · 트리 기기 이름 · 활동 표시줄 개수를 지금 상태에 맞춘다 (1초마다 + 값이 올 때마다) */
+function renderAlertMarks(now = serverNow()) {
+  const rooms = new Set();
+  const live = [];
+  for (const dev of S.devices.values()) {
+    const on = isAlerting(dev, now);
+    if (on) { rooms.add(dev.room); live.push(dev.device_id); }
+    dev.els.treeLi?.classList.toggle("alerting", on);
+    for (const spec of TILES[dev.type] || []) {
+      if (!spec.alert) continue;                           // 경보가 나는 값의 타일만 (env 는 온도만)
+      const tile = S.tiles.get(tileKey(dev, spec));
+      if (!tile) continue;
+      tile.el.classList.toggle("alerting", on);
+      tile.el.querySelector(".t-alert").textContent =
+        on ? `⚠ ${ALERT_NAME[dev.alert.type] || dev.alert.type} ${hhmmss(dev.alert.started_at)}` : "";
+    }
+  }
+  for (const [room, r] of S.rooms) r.tabAlert.hidden = !rooms.has(room);
+  const badge = $("#alert-badge");
+  badge.textContent = live.length;
+  badge.hidden = !live.length;
+  const key = live.join(",");
+  if (key !== S.alertKey || now - lastListRender > LIST_REFRESH_MS) { S.alertKey = key; renderAlertList(now); }
+}
+
+/** 사이드바 경보 목록: 오늘 경보를 방별로 묶고, 최신순. 진행 중인 경보는 빨갛게. */
+function renderAlertList(now = serverNow()) {
+  lastListRender = now;
+  const t0 = todayStart();
+  const items = [...S.alerts.values()].filter((a) => a.created_at >= t0).sort((a, b) => b.started_at - a.started_at);
+  $("#alert-count").textContent = `오늘 ${items.length}건`;
+  const box = $("#alert-list");
+  if (!items.length) { box.replaceChildren(h("div", { class: "placeholder" }, "오늘 발생한 경보가 없습니다.")); return; }
+  const byRoom = new Map();
+  for (const a of items) {
+    if (!byRoom.has(a.room)) byRoom.set(a.room, []);
+    byRoom.get(a.room).push(a);
+  }
+  const rows = [];
+  for (const room of [...byRoom.keys()].sort()) {
+    const list = byRoom.get(room);
+    const liveN = list.filter((a) => {
+      const dev = S.devices.get(a.device_id);
+      return !!dev && dev.alert?.alert_id === a.alert_id && isAlerting(dev, now);
+    }).length;
+    rows.push(h("div", { class: "alert-group", onclick: () => openRoom(room) },
+      foldChev("alerts", room), h("span", { class: "ficon" }, "#"), room,
+      // 접혀 있어도 진행 중인 경보가 있으면 보이게
+      liveN ? h("span", { class: "live-tag", title: "진행 중인 경보" }, `진행 중 ${liveN}`) : null,
+      h("span", { class: "badge" }, list.length)));
+    if (fold.alerts.has(room)) continue;
+    for (const a of list) {
+      const dev = S.devices.get(a.device_id);
+      const on = !!dev && dev.alert?.alert_id === a.alert_id && isAlerting(dev, now);
+      rows.push(h("div", {
+        class: `alert-item${on ? " live" : ""}`, onclick: () => openRoom(room),
+        title: `${a.alert_id} · 구간 시작 ${hhmmssms(a.started_at)} · 경보 생성 ${hhmmssms(a.created_at)}`,
+      },
+        h("div", { class: "a1" },
+          h("span", { class: "ic" }, "⚠"), h("span", { class: "type" }, ALERT_NAME[a.type] || a.type),
+          on ? h("span", { class: "live-tag" }, "진행 중") : null,
+          h("span", { class: "grow" }), h("span", { class: "time" }, hhmmss(a.started_at))),
+        h("div", { class: "a2" },
+          h("code", {}, a.device_id), h("span", { class: "msg" }, a.message),
+          h("span", { class: "grow" }), h("span", { class: "ago" }, ago(now - a.started_at)))));
+    }
+  }
+  box.replaceChildren(...rows);
+}
+
 // ---------------------------------------------------------------- SSE
 function onReading(r) {
   const dev = upsertDevice({ device_id: r.device_id, type: r.type, room: r.room });
   if (S.layoutDirty) buildLayout();
   if (!addReading(dev, r)) return;
   refreshDevice(dev);
+  renderAlertMarks();
   log("reading", r.device_id, brief(r));
 }
 
@@ -499,7 +638,8 @@ function openEvents() {
     S.connected = true;
     S.everConnected = true;
     renderConn();
-    if (again && S.ready) loadHistory().catch(onFatal); // 끊긴 동안의 기록을 다시 읽어 그래프 빈 곳을 메운다
+    // 끊긴 동안의 기록 · 경보를 다시 읽어 빈 곳을 메운다 (이미 있는 seq · alert_id 는 걸러진다)
+    if (again && S.ready) loadHistory().then(loadAlerts).catch(onFatal);
   });
   es.addEventListener("error", async () => {
     S.connected = false;
@@ -521,7 +661,10 @@ function openEvents() {
   es.addEventListener("status", (e) => onStatus(JSON.parse(e.data)));
   es.addEventListener("alert", (e) => {
     const a = JSON.parse(e.data);
-    log("alert", a.device_id, `⚠ ${a.type} · ${a.message}`);
+    if (!addAlert(a)) return;
+    log("alert", a.device_id, `⚠ ${ALERT_NAME[a.type] || a.type} · ${a.message}`);
+    renderAlertList();
+    renderAlertMarks();
   });
 }
 
@@ -567,6 +710,7 @@ function tick() {
   const now = serverNow();
   $("#sb-clock").textContent = hhmmss(now);
   refreshClocks(now);
+  renderAlertMarks(now);                                 // 60초가 지나 끝난 경보 구간은 표시를 내린다
   redrawVisible();                                       // 시간이 흐르면 그래프도 왼쪽으로 흐른다
 }
 
@@ -601,6 +745,7 @@ async function boot() {
 
   openEvents();                                          // 기록을 읽는 동안 온 reading 은 queue 에 모인다
   await loadHistory();
+  await loadAlerts();
   S.ready = true;
   for (const r of S.queue.splice(0)) onReading(r);       // 겹치는 seq 는 addReading 이 걸러 낸다
   redrawVisible();
