@@ -3,10 +3,109 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Smart Campus IoT</title>
+  <title>Smart Campus</title>
+  <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
-  <h1>Smart Campus IoT</h1>
-  <p>대시보드 준비 중 — <a href="/docs">API 문서</a></p>
+
+<!-- 로그인 (토큰이 없거나 만료되면 보인다) -->
+<div class="login" id="login" hidden>
+  <form class="login-box" id="login-form" autocomplete="on">
+    <div class="login-brand"><span class="logo">&gt;_</span>Smart Campus</div>
+    <p class="note">스마트 캠퍼스 IoT 대시보드에 로그인하세요.</p>
+    <label>사용자 이름<input id="login-user" name="username" autocomplete="username" required></label>
+    <label>비밀번호<input id="login-pass" name="password" type="password" autocomplete="current-password" required></label>
+    <div class="login-error" id="login-error" role="alert"></div>
+    <button class="button primary" id="login-btn" type="submit">로그인</button>
+  </form>
+</div>
+
+<!-- ① 제목 표시줄 -->
+<header class="titlebar">
+  <div class="brand"><span class="logo">&gt;_</span><span>Smart Campus</span></div>
+  <div class="command-center">
+    <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
+    <span id="cc-text">smart-campus</span>
+  </div>
+  <div class="account">
+    <span class="chip" id="user">—</span>
+    <button class="chip btn" id="logout">로그아웃</button>
+  </div>
+</header>
+
+<div class="workbench">
+
+  <!-- ② 활동 표시줄 -->
+  <nav class="activitybar">
+    <button class="act on" data-view="explorer" title="탐색기 — 방 · 기기">
+      <svg viewBox="0 0 24 24"><path d="M14 3H8a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V7z"/><path d="M14 3v4h4"/><path d="M4 7v13a1 1 0 0 0 1 1h9"/></svg>
+    </button>
+    <button class="act" data-view="control" title="제어 — 환기장치">
+      <svg viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.3 6.6a8 8 0 1 0 11.4 0"/></svg>
+    </button>
+    <button class="act" data-view="system" title="시스템 — 수신 · 저장 통계">
+      <svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+    </button>
+  </nav>
+
+  <!-- ③ 사이드바 -->
+  <aside class="sidebar">
+    <section class="view on" data-view="explorer">
+      <div class="view-title">탐색기</div>
+      <div class="section-head">▾ 방 · 기기 <span class="note" id="tree-count"></span></div>
+      <ul class="tree" id="tree"></ul>
+    </section>
+
+    <section class="view" data-view="control">
+      <div class="view-title">제어</div>
+      <div class="placeholder">환기장치 제어는 다음 단계에서 연결합니다.</div>
+    </section>
+
+    <section class="view" data-view="system">
+      <div class="view-title">시스템</div>
+      <div class="section-head">▾ 수신 · 저장</div>
+      <dl class="kv" id="stats"></dl>
+      <div class="section-head" id="invalid-head" hidden>▾ 버린 이유</div>
+      <dl class="kv" id="invalid"></dl>
+    </section>
+  </aside>
+
+  <!-- ④ 편집기 + 아래 터미널 -->
+  <div class="main">
+    <section class="editor">
+      <div class="tabs" id="editor-tabs"></div>
+      <div class="breadcrumbs" id="crumbs">smart-campus</div>
+      <div class="editor-body" id="editor-body">
+        <div class="empty">기기 목록을 불러오는 중…</div>
+      </div>
+    </section>
+
+    <!-- 터미널: 지금 열린 방의 센서마다 칸 하나 (VS Code 터미널 분할처럼) -->
+    <section class="panel" id="panel">
+      <div class="sash" id="panel-sash" title="끌어서 높이 조절 · 끝까지 내리면 접힘"></div>
+      <div class="panel-head" id="panel-head" title="두 번 눌러 접기/펴기">
+        <span class="ptitle">실시간 로그 · <span id="term-room">—</span></span>
+        <span class="grow"></span>
+        <button class="icon-btn small" id="log-pause" title="일시정지">❙❙</button>
+        <button class="icon-btn small" id="log-clear" title="이 방 로그 지우기">⌫</button>
+        <button class="icon-btn small" id="panel-toggle" title="접기">⌄</button>
+      </div>
+      <div class="term" id="term"></div>
+    </section>
+  </div>
+</div>
+
+<!-- ⑤ 상태 표시줄 -->
+<footer class="statusbar">
+  <span class="sb remote" id="sb-prefix">⇄ —</span>
+  <span class="sb" id="sb-conn"><i class="dot"></i>연결 중…</span>
+  <button class="sb" id="sb-term" title="실시간 로그 열기/닫기">⌨ 실시간 로그</button>
+  <span class="grow"></span>
+  <span class="sb" id="sb-devices">기기 —</span>
+  <span class="sb" id="sb-status"><i class="dot g"></i><span id="n-online">0</span><i class="dot y"></i><span id="n-stale">0</span><i class="dot r"></i><span id="n-offline">0</span></span>
+  <span class="sb" id="sb-clock">--:--:--</span>
+</footer>
+
+<script type="module" src="js/app.js"></script>
 </body>
 </html>

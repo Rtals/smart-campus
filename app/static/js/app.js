@@ -1,0 +1,613 @@
+/* 대시보드 본체.
+
+흐름
+  1) 토큰 확인(/auth/me) → 없거나 401 이면 로그인 화면
+  2) /stats(prefix) · /devices 로 방 · 탭 · 트리 · 타일을 만든다 (방 이름은 받은 값으로만 만든다)
+  3) SSE 를 먼저 연결해 두고, 그동안 온 reading 은 줄(queue)에 모은다
+  4) 기기마다 /readings 로 최근 10분을 읽어 그래프를 채운 뒤, 모아 둔 reading 을 이어 붙인다
+     → 기록과 실시간이 겹치는 부분은 seq 로 걸러 같은 점을 두 번 찍지 않는다
+  5) 이후는 SSE: reading → 값 · 그래프, status → 상태 점. 끊겼다 다시 붙으면 기록을 다시 읽어 빈 곳을 메운다
+*/
+import * as api from "./api.js";
+import { Chart } from "./chart.js";
+import { TILES, TYPE_NAME, TYPE_ORDER } from "./metrics.js";
+
+const WINDOW_MS = 10 * 60 * 1000;      // 그래프에 보이는 시간
+const IMU_HISTORY_MS = 2 * 60 * 1000;  // imu 는 초당 5건이라 처음 읽는 기록을 줄인다
+const KEEP_MS = WINDOW_MS + 60 * 1000; // 메모리에 남겨 두는 시간
+const LOG_MAX = 200;                   // 터미널: 기기 하나당 기억하는 로그 줄 수
+const LOG_SEED = 20;                   // 터미널: 처음 열 때 기록에서 미리 채우는 줄 수
+const SEQ_RESET_GAP = 20;              // 서버(devices.py)와 같은 기준: seq 가 이만큼 뒤로 가면 기기 재시작
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => document.querySelectorAll(sel);
+
+/** 작은 DOM 도우미. 글자는 항상 텍스트 노드로 넣는다 (받은 값을 innerHTML 로 넣지 않는다). */
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null) continue;
+    if (k === "class") el.className = v;
+    else if (k === "dataset") Object.assign(el.dataset, v);
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v);
+  }
+  for (const c of kids.flat()) if (c != null) el.append(c instanceof Node ? c : String(c));
+  return el;
+}
+
+const pad2 = (n) => String(n).padStart(2, "0");
+const hhmmss = (t) => new Date(t).toTimeString().slice(0, 8);
+const hhmmssms = (t) => `${hhmmss(t)}.${String(new Date(t).getMilliseconds()).padStart(3, "0")}`;
+function ago(ms) {
+  if (ms < 1500) return "방금";
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}초 전`;
+  if (s < 3600) return `${Math.floor(s / 60)}분 ${pad2(s % 60)}초 전`;
+  return `${Math.floor(s / 3600)}시간 전`;
+}
+function dur(ms) {
+  const s = Math.floor(ms / 1000);
+  return s < 60 ? `${s}초` : `${Math.floor(s / 60)}분 ${pad2(s % 60)}초`;
+}
+
+// ---------------------------------------------------------------- 상태
+const S = {
+  me: null,
+  prefix: "",
+  devices: new Map(),   // device_id → { device_id, type, room, status, last_seen, data, lastSeq, els }
+  series: new Map(),    // "device_id|key" → [{t, v}]  (화면을 다시 만들어도 유지)
+  tiles: new Map(),     // "device_id|key" → { el, chart, spec, dev }
+  rooms: new Map(),     // 방 이름 → { tabDot }
+  activeRoom: null,
+  layoutDirty: false,
+  ready: false,         // 기록을 다 읽었는가 (그 전의 reading 은 queue 로)
+  queue: [],
+  connected: false,
+  everConnected: false,
+  skew: 0,              // 서버 시계 - 브라우저 시계 (ms). 그래프 오른쪽 끝을 서버 시각에 맞춘다
+  skewInit: false,
+};
+const serverNow = () => Date.now() + S.skew;
+const tileKey = (dev, spec) => `${dev.device_id}|${spec.key}`;
+
+// ---------------------------------------------------------------- 로그인
+function showLogin(msg = "") {
+  $("#login").hidden = false;
+  $("#login-error").textContent = msg;
+  $("#login-user").focus();
+}
+
+$("#login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("#login-btn");
+  btn.disabled = true;
+  $("#login-error").textContent = "";
+  try {
+    const ok = await api.login($("#login-user").value.trim(), $("#login-pass").value);
+    if (!ok) { $("#login-error").textContent = "사용자 이름 또는 비밀번호가 맞지 않습니다."; return; }
+    location.reload();                                   // 깨끗한 상태로 다시 시작
+  } catch {
+    $("#login-error").textContent = "서버에 연결할 수 없습니다.";
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#logout").addEventListener("click", () => { api.setToken(null); location.reload(); });
+
+// ---------------------------------------------------------------- 기기 · 측정값
+function upsertDevice(d) {
+  let dev = S.devices.get(d.device_id);
+  if (!dev) {
+    dev = { device_id: d.device_id, type: d.type, room: d.room, status: d.status || "online",
+            last_seen: d.last_seen ?? null, data: null, lastSeq: null, els: {} };
+    S.devices.set(d.device_id, dev);
+    S.layoutDirty = true;
+    return dev;
+  }
+  if (d.room && d.room !== dev.room) { dev.room = d.room; S.layoutDirty = true; }
+  if (d.status) dev.status = d.status;
+  if (d.last_seen != null) dev.last_seen = Math.max(dev.last_seen || 0, d.last_seen);
+  return dev;
+}
+
+/** 측정값 1건을 그래프 데이터에 넣는다. 이미 넣은 seq 면 false. */
+function addReading(dev, r) {
+  if (dev.lastSeq != null) {
+    const reset = dev.lastSeq - r.seq > SEQ_RESET_GAP || (r.seq === 1 && dev.lastSeq > 1);
+    if (r.seq <= dev.lastSeq && !reset) return false;
+  }
+  dev.lastSeq = r.seq;
+  dev.data = r.data;
+  dev.last_seen = Math.max(dev.last_seen || 0, r.received_at);
+  for (const spec of TILES[dev.type] || []) {
+    const v = spec.value(r.data);
+    if (typeof v !== "number" || !Number.isFinite(v)) continue;
+    const key = tileKey(dev, spec);
+    if (!S.series.has(key)) S.series.set(key, []);
+    const pts = S.series.get(key);
+    pts.push({ t: r.received_at, v });
+    if (pts.length > 1 && pts[pts.length - 2].t > r.received_at) pts.sort((a, b) => a.t - b.t);
+    const cut = r.received_at - KEEP_MS;
+    let k = 0;
+    while (k < pts.length && pts[k].t < cut) k++;
+    if (k) pts.splice(0, k);
+  }
+  return true;
+}
+
+async function loadHistory() {
+  const now = serverNow();
+  await Promise.all([...S.devices.values()].map(async (dev) => {
+    const from = now - (dev.type === "imu" ? IMU_HISTORY_MS : WINDOW_MS);
+    try {
+      const items = await api.readings(dev.device_id, from);
+      for (const r of items) addReading(dev, r);
+      // 터미널 칸이 처음부터 비어 있지 않게, 아직 로그가 없는 기기는 기록의 마지막 몇 줄로 채운다
+      if (!logs.get(dev.device_id)?.length) {
+        logs.set(dev.device_id, items.slice(-LOG_SEED).map((r) => (
+          { kind: "reading", t: r.received_at, text: brief({ ...r, type: dev.type }) })));
+      }
+    } catch (e) {
+      if (e instanceof api.AuthError) throw e;
+      console.warn("기록 읽기 실패", dev.device_id, e);
+    }
+  }));
+  S.devices.forEach(refreshDevice);
+  renderTerminal();
+}
+
+// ---------------------------------------------------------------- 화면 만들기
+function devicesIn(room) {
+  return [...S.devices.values()]
+    .filter((d) => d.room === room)
+    .sort((a, b) => (TYPE_ORDER.indexOf(a.type) - TYPE_ORDER.indexOf(b.type)) || a.device_id.localeCompare(b.device_id));
+}
+
+function makeTile(dev, spec) {
+  const key = tileKey(dev, spec);
+  const canvas = h("canvas", { class: "chart" });
+  const el = h("div", { class: "tile", dataset: { device: dev.device_id } },
+    h("div", { class: "t-head" },
+      h("span", { class: "lbl" }, spec.label),
+      h("span", { class: "t-status" }),
+      h("span", { class: "grow" }),
+      h("i", { class: "dot" }),
+      h("code", {}, dev.device_id)),
+    h("div", { class: "value" }, h("span", { class: "v" }, "—"), h("span", { class: "u" }, spec.unit || "")),
+    h("div", { class: "sub" }),
+    canvas,
+    h("div", { class: "t-foot" },
+      h("span", { class: "seen" }, "수신 기록 없음"),
+      h("span", { class: "grow" }),
+      spec.limitText ? h("span", { class: "lim" }, `- - 경보 기준 ${spec.limitText}`) : null));
+  if (!S.series.has(key)) S.series.set(key, []);
+  const chart = new Chart(canvas, spec);
+  chart.points = S.series.get(key);
+  S.tiles.set(key, { el, chart, spec, dev });
+  return el;
+}
+
+function buildLayout() {
+  S.layoutDirty = false;
+  S.tiles.clear();
+  S.rooms = new Map();
+  const rooms = [...new Set([...S.devices.values()].map((d) => d.room))].sort();
+  if (!rooms.includes(S.activeRoom)) S.activeRoom = rooms[0] ?? null;
+
+  const tree = $("#tree"), tabs = $("#editor-tabs"), body = $("#editor-body");
+  tree.replaceChildren(); tabs.replaceChildren(); body.replaceChildren();
+  $("#tree-count").textContent = `방 ${rooms.length} · 기기 ${S.devices.size}`;
+  if (!rooms.length) body.append(h("div", { class: "empty" }, "아직 받은 기기가 없습니다. 센서 데이터를 기다리는 중…"));
+
+  for (const room of rooms) {
+    const devs = devicesIn(room);
+    const tabDot = h("span", { class: "tab-dot" });
+    const headDots = h("span", { class: "dots" });
+
+    // 탐색기 트리
+    tree.append(h("li", { class: "room-node", dataset: { room }, onclick: () => openRoom(room) },
+      h("span", { class: "chev" }, "▾"), h("span", { class: "ficon" }, "#"), room,
+      h("span", { class: "note count" }, `${devs.length}`)));
+    for (const dev of devs) {
+      dev.els.treeDot = h("i", { class: "dot" });
+      dev.els.treeLi = h("li", { class: "dev" },                // 기기 줄은 표시만 한다 (누를 수 없음)
+        dev.els.treeDot, h("code", {}, dev.device_id), h("span", { class: "note" }, TYPE_NAME[dev.type] || dev.type));
+      tree.append(dev.els.treeLi);
+      dev.els.headDot = h("i", { class: "dot", title: dev.device_id });
+      headDots.append(dev.els.headDot);
+    }
+
+    // 편집기 탭
+    tabs.append(h("button", { class: "tab", dataset: { room }, onclick: () => openRoom(room) },
+      h("span", { class: "ficon" }, "#"), room, tabDot));
+
+    // 방 본문: 머리 + 타일
+    const tiles = h("div", { class: "tiles" });
+    for (const dev of devs) for (const spec of TILES[dev.type] || []) tiles.append(makeTile(dev, spec));
+    body.append(h("article", { class: "room", dataset: { room } },
+      h("div", { class: "room-head" },
+        h("h1", {}, room), h("span", { class: "note" }, `기기 ${devs.length}대`), headDots,
+        h("span", { class: "grow" }), h("span", { class: "note room-summary" })),
+      tiles));
+    S.rooms.set(room, { tabDot });
+  }
+  openRoom(S.activeRoom);
+  S.devices.forEach(refreshDevice);
+}
+
+function openRoom(room) {
+  if (room == null) return;
+  S.activeRoom = room;
+  $$(".tab").forEach((el) => el.classList.toggle("on", el.dataset.room === room));
+  $$(".room").forEach((el) => el.classList.toggle("on", el.dataset.room === room));
+  $$(".room-node").forEach((el) => el.classList.toggle("on", el.dataset.room === room));
+  $("#crumbs").replaceChildren("smart-campus", h("span", {}, "›"), room);
+  renderTerminal();
+  requestAnimationFrame(redrawVisible);               // 막 보이게 된 그래프는 크기가 생긴 뒤 그린다
+}
+
+// ---------------------------------------------------------------- 화면 갱신
+const STATUS_DOT = { online: "g", stale: "y", offline: "r" };
+
+function setDot(el, status) {
+  if (!el) return;
+  el.className = `dot ${STATUS_DOT[status] || ""}`;
+}
+
+/** 기기 하나의 값 · 상태를 그 기기의 모든 타일과 상태 점에 반영한다. */
+function refreshDevice(dev) {
+  setDot(dev.els.treeDot, dev.status);
+  setDot(dev.els.headDot, dev.status);
+  setDot(dev.els.termDot, dev.status);
+  if (dev.els.treeLi) dev.els.treeLi.title = dev.last_seen ? `마지막 수신 ${hhmmss(dev.last_seen)}` : "수신 기록 없음";
+  for (const spec of TILES[dev.type] || []) {
+    const tile = S.tiles.get(tileKey(dev, spec));
+    if (!tile) continue;
+    const { el, chart } = tile;
+    el.classList.toggle("stale", dev.status === "stale");
+    el.classList.toggle("offline", dev.status === "offline");
+    setDot(el.querySelector(".dot"), dev.status);
+    el.querySelector(".t-status").textContent = dev.status === "online" ? "" : dev.status;
+    chart.dim = dev.status !== "online";
+    const d = dev.data;
+    if (d) {
+      el.querySelector(".v").textContent = spec.text(d);
+      el.querySelector(".sub").textContent = spec.sub ? spec.sub(d) : "";
+      const lim = spec.limit ? spec.limit(d) : null;
+      chart.limit = Number.isFinite(lim) ? lim : null;
+      el.classList.toggle("over", !!spec.over && spec.over(spec.value(d), d));
+      if (spec.kind === "state") el.classList.toggle("active", spec.value(d) === 1);
+    }
+    markDirty(tile);
+  }
+}
+
+/** 시간이 흐르기만 해도 바뀌는 글자: 마지막 수신 n초 전 · 문 열린 지 n초 */
+function refreshClocks(now) {
+  for (const { el, dev, spec, chart } of S.tiles.values()) {
+    const seen = el.querySelector(".seen");
+    seen.textContent = dev.last_seen ? `마지막 수신 ${ago(now - dev.last_seen)}` : "수신 기록 없음";
+    if (dev.type === "door" && spec.kind === "state") {
+      const pts = chart.points;
+      let i = pts.length - 1;
+      if (i >= 0 && pts[i].v === 1) {
+        while (i > 0 && pts[i - 1].v === 1) i--;
+        const open = now - pts[i].t;
+        el.querySelector(".sub").textContent = `${dur(open)}째 열림`;
+        el.classList.toggle("over", open >= 120 * 1000);   // 계약: 열린 채 120초면 경보 조건
+      } else {
+        el.querySelector(".sub").textContent = "";
+        el.classList.remove("over");
+      }
+    }
+  }
+}
+
+function renderCounts() {
+  const n = { online: 0, stale: 0, offline: 0 };
+  for (const d of S.devices.values()) n[d.status] = (n[d.status] || 0) + 1;
+  $("#sb-devices").textContent = `기기 ${S.devices.size}`;
+  $("#n-online").textContent = n.online;
+  $("#n-stale").textContent = n.stale;
+  $("#n-offline").textContent = n.offline;
+  // 방 탭 · 방 머리: 가장 나쁜 기기 상태를 점으로
+  for (const [room, r] of S.rooms) {
+    const devs = devicesIn(room);
+    const worst = devs.some((d) => d.status === "offline") ? "offline" : devs.some((d) => d.status === "stale") ? "stale" : null;
+    r.tabDot.className = `tab-dot ${worst ? STATUS_DOT[worst] : ""}`;
+    const ok = devs.filter((d) => d.status === "online").length;
+    const art = $(`.room[data-room="${CSS.escape(room)}"] .room-summary`);
+    if (art) art.textContent = `online ${ok}/${devs.length}`;
+  }
+}
+
+function renderConn() {
+  const el = $("#sb-conn");
+  el.replaceChildren(h("i", { class: `dot ${S.connected ? "g" : "r"}` }),
+    S.connected ? "실시간 연결됨" : "연결 끊김 — 다시 연결 중…");
+  el.classList.toggle("bad", !S.connected);
+}
+
+// 그래프는 requestAnimationFrame 으로 모아서 한 번에 그린다 (값이 몰려와도 프레임당 한 번)
+const dirty = new Set();
+let rafPending = false;
+function markDirty(tile) {
+  dirty.add(tile);
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(() => {
+    rafPending = false;
+    const now = serverNow();
+    for (const t of dirty) t.chart.draw(now, WINDOW_MS);
+    dirty.clear();
+  });
+}
+function redrawVisible() {
+  const now = serverNow();
+  for (const t of S.tiles.values()) if (t.el.offsetParent) t.chart.draw(now, WINDOW_MS);
+}
+
+// ---------------------------------------------------------------- 터미널 (센서별 실시간 로그)
+// 기기마다 최근 LOG_MAX 줄을 기억해 두고, 지금 열린 방의 기기만 칸으로 나눠 보여 준다.
+// 방 탭을 바꾸면 칸을 다시 만들고 기억해 둔 줄을 채운다.
+const logs = new Map();       // device_id → [{ kind, t, text }]
+const termBodies = new Map(); // 지금 화면에 있는 칸: device_id → 로그 목록 element
+let logPaused = false;
+
+function logLine(e) {
+  return h("div", { class: `line ${e.kind}`, title: `${hhmmssms(e.t)}  ${e.text}` },
+    h("span", { class: "time" }, hhmmss(e.t)),
+    h("span", { class: "s" }, e.text));
+}
+
+function log(kind, deviceId, text) {
+  if (!logs.has(deviceId)) logs.set(deviceId, []);
+  const buf = logs.get(deviceId);
+  const e = { kind, t: serverNow(), text };
+  buf.push(e);
+  if (buf.length > LOG_MAX) buf.shift();
+  const box = termBodies.get(deviceId);
+  if (!box || logPaused) return;
+  const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;   // 맨 아래를 보고 있을 때만 따라 내려간다
+  box.append(logLine(e));
+  while (box.childElementCount > LOG_MAX) box.firstElementChild.remove();
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+
+/** 지금 열린 방의 기기 수만큼 터미널 칸을 만든다. */
+function renderTerminal() {
+  const term = $("#term");
+  termBodies.clear();
+  term.replaceChildren();
+  $("#term-room").textContent = S.activeRoom ?? "—";
+  for (const dev of devicesIn(S.activeRoom)) {
+    dev.els.termDot = h("i", { class: "dot" });
+    setDot(dev.els.termDot, dev.status);
+    const body = h("div", { class: "pane-log" }, ...(logs.get(dev.device_id) || []).map(logLine));
+    term.append(h("div", { class: "pane" },
+      h("div", { class: "pane-head" }, dev.els.termDot, h("code", {}, dev.device_id),
+        h("span", { class: "note" }, TYPE_NAME[dev.type] || dev.type)),
+      body));
+    termBodies.set(dev.device_id, body);
+  }
+  requestAnimationFrame(() => termBodies.forEach((b) => { b.scrollTop = b.scrollHeight; }));
+}
+
+$("#log-pause").addEventListener("click", (e) => {
+  logPaused = !logPaused;
+  e.currentTarget.textContent = logPaused ? "▶" : "❙❙";
+  e.currentTarget.title = logPaused ? "다시 보기" : "일시정지";
+  if (!logPaused) renderTerminal();                     // 멈춘 동안 쌓인 줄을 한 번에 채운다
+});
+$("#log-clear").addEventListener("click", () => {
+  for (const id of termBodies.keys()) logs.delete(id);
+  renderTerminal();
+});
+// 터미널 높이 · 접기. 위쪽 경계(sash)를 끌어 높이를 바꾸고, PANEL_MIN 보다 낮게 끌면 접는다 (VS Code 와 같은 동작).
+// 높이와 접힘 상태는 localStorage 에 기억한다.
+const PANEL_HEAD = 28;        // 접혔을 때 남는 제목줄 높이
+const PANEL_MIN = 80;         // 이보다 낮게 끌면 접힘
+const EDITOR_MIN = 160;       // 편집기는 최소 이만큼 남긴다
+const panel = $("#panel");
+const panelState = JSON.parse(localStorage.getItem("sc.panel") || "null") || { h: 168, collapsed: false };
+
+function applyPanel() {
+  panel.style.height = `${panelState.h}px`;
+  panel.classList.toggle("collapsed", panelState.collapsed);
+  const btn = $("#panel-toggle");
+  btn.textContent = panelState.collapsed ? "⌃" : "⌄";
+  btn.title = panelState.collapsed ? "펴기" : "접기";
+  localStorage.setItem("sc.panel", JSON.stringify(panelState));
+  requestAnimationFrame(redrawVisible);                 // 편집기 높이가 바뀌었으니 그래프를 다시 그린다
+}
+
+function togglePanel() {
+  panelState.collapsed = !panelState.collapsed;
+  applyPanel();
+  if (!panelState.collapsed) requestAnimationFrame(() => termBodies.forEach((b) => { b.scrollTop = b.scrollHeight; }));
+}
+
+$("#panel-sash").addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  const sash = e.currentTarget;
+  sash.setPointerCapture(e.pointerId);
+  sash.classList.add("drag");
+  document.body.classList.add("resizing");
+  const startY = e.clientY;
+  const startH = panelState.collapsed ? PANEL_HEAD : panel.offsetHeight;
+  const maxH = $(".main").clientHeight - EDITOR_MIN;
+  const prevH = panelState.h;                            // 끌어서 접으면, 다시 펼 때 이 높이로 돌아간다
+  const move = (ev) => {
+    const want = startH + (startY - ev.clientY);         // 위로 끌수록 커진다
+    if (want < PANEL_MIN) { panelState.collapsed = true; panelState.h = prevH; }
+    else { panelState.collapsed = false; panelState.h = Math.round(Math.min(want, maxH)); }
+    applyPanel();
+  };
+  const up = () => {
+    sash.classList.remove("drag");
+    document.body.classList.remove("resizing");
+    sash.removeEventListener("pointermove", move);
+    sash.removeEventListener("pointerup", up);
+  };
+  sash.addEventListener("pointermove", move);
+  sash.addEventListener("pointerup", up);
+});
+$("#panel-head").addEventListener("dblclick", (e) => { if (!e.target.closest("button")) togglePanel(); });
+$("#panel-toggle").addEventListener("click", togglePanel);
+$("#sb-term").addEventListener("click", togglePanel);
+applyPanel();
+
+/** 좁은 칸에 맞춘 한 줄 요약 (따옴표 · 괄호 없이, 단위 포함) */
+function brief(r) {
+  const d = r.data;
+  switch (r.type) {
+    case "env": return `${d.temperature}°C  ${d.humidity}%`;
+    case "co2": return `${d.co2} ppm`;
+    case "occupancy": return `${d.count} / ${d.capacity}명`;
+    case "power": return `${d.power} W  · ${d.energy} Wh`;
+    case "vent": return `${d.state}  ${d.power} W${d.last_cmd ? `  cmd ${d.last_cmd}` : ""}`;
+    case "door": return d.state;
+    case "imu": return `peak ${TILES.imu[0].text(d)}g  (${(d.samples || []).length}개)`;
+    default: return Object.entries(d).map(([k, v]) => `${k} ${v}`).join(" · ");
+  }
+}
+
+// ---------------------------------------------------------------- SSE
+function onReading(r) {
+  const dev = upsertDevice({ device_id: r.device_id, type: r.type, room: r.room });
+  if (S.layoutDirty) buildLayout();
+  if (!addReading(dev, r)) return;
+  refreshDevice(dev);
+  log("reading", r.device_id, brief(r));
+}
+
+function onStatus(s) {
+  const prev = S.devices.get(s.device_id)?.status;
+  const dev = upsertDevice(s);
+  if (S.layoutDirty) buildLayout();
+  if (prev && prev !== s.status) log("status", s.device_id, `${prev} → ${s.status}`);
+  refreshDevice(dev);
+  renderCounts();
+}
+
+function openEvents() {
+  const es = api.events();
+  es.addEventListener("open", () => {
+    const again = S.everConnected && !S.connected;
+    S.connected = true;
+    S.everConnected = true;
+    renderConn();
+    if (again && S.ready) loadHistory().catch(onFatal); // 끊긴 동안의 기록을 다시 읽어 그래프 빈 곳을 메운다
+  });
+  es.addEventListener("error", async () => {
+    S.connected = false;
+    renderConn();
+    try {
+      await api.get("/auth/me");                         // 401 이면 토큰 문제 → 로그인으로
+    } catch (e) {
+      if (e instanceof api.AuthError) { es.close(); showLogin("세션이 만료되었습니다. 다시 로그인하세요."); }
+    }
+  });
+  es.addEventListener("reading", (e) => {
+    const r = JSON.parse(e.data);
+    const skew = r.received_at - Date.now();
+    S.skew = S.skewInit ? S.skew * 0.9 + skew * 0.1 : skew;
+    S.skewInit = true;
+    if (!S.ready) S.queue.push(r);
+    else onReading(r);
+  });
+  es.addEventListener("status", (e) => onStatus(JSON.parse(e.data)));
+  es.addEventListener("alert", (e) => {
+    const a = JSON.parse(e.data);
+    log("alert", a.device_id, `⚠ ${a.type} · ${a.message}`);
+  });
+}
+
+// ---------------------------------------------------------------- 시스템 통계
+function renderStats(st) {
+  const c = st.counts || {};
+  const fmt = (v) => (typeof v === "number" ? v.toLocaleString() : v ?? "—");
+  const rows = [
+    ["토픽 prefix", st.topic_prefix],
+    ["브로커 연결", st.mqtt_connected ? "연결됨" : "끊김"],
+    ["수신", c.received || 0],
+    ["저장", c.stored || 0],
+    ["중복 제거", c.duplicate || 0],
+    ["버린 메시지", st.invalid_total || 0],
+    ["seq 재시작 감지", c.seq_reset || 0],
+    ["status 메시지", c.status || 0],
+    ["SSE 연결 수", st.sse_clients],
+    ["SSE 버린 이벤트", st.sse_dropped],
+    ["경보 생성", st.alerts_created],
+    ["명령 발행", st.commands_published],
+  ];
+  $("#stats").replaceChildren(...rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, fmt(v))]));
+  const inv = Object.entries(st.invalid || {});
+  $("#invalid-head").hidden = !inv.length;
+  $("#invalid").replaceChildren(...inv.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, fmt(v))]));
+}
+
+async function refreshStats() {
+  try { renderStats(await api.get("/stats")); } catch (e) { if (e instanceof api.AuthError) onFatal(e); }
+}
+
+// ---------------------------------------------------------------- 고정 UI (활동 표시줄)
+const pick = (sel, key, val) => $$(sel).forEach((el) => el.classList.toggle("on", el.dataset[key] === val));
+$$(".act[data-view]").forEach((b) => b.addEventListener("click", () => {
+  pick(".act[data-view]", "view", b.dataset.view);
+  pick(".view", "view", b.dataset.view);
+  if (b.dataset.view === "system") refreshStats();
+}));
+new ResizeObserver(() => redrawVisible()).observe($("#editor-body"));
+
+// ---------------------------------------------------------------- 시작
+function tick() {
+  const now = serverNow();
+  $("#sb-clock").textContent = hhmmss(now);
+  refreshClocks(now);
+  redrawVisible();                                       // 시간이 흐르면 그래프도 왼쪽으로 흐른다
+}
+
+function onFatal(e) {
+  if (e instanceof api.AuthError) { showLogin("다시 로그인하세요."); return; }
+  console.error(e);
+}
+
+async function boot() {
+  if (!api.token()) { showLogin(); return; }
+  try {
+    S.me = await api.get("/auth/me");
+  } catch (e) {
+    showLogin(e instanceof api.AuthError ? "" : "서버에 연결할 수 없습니다.");
+    return;
+  }
+  $("#login").hidden = true;
+  $("#user").textContent = `${S.me.username} · ${S.me.role}`;
+  document.body.classList.add(`role-${S.me.role}`);
+
+  const [stats, devices] = await Promise.all([api.get("/stats"), api.get("/devices")]);
+  S.prefix = stats.topic_prefix || "";
+  document.title = `Smart Campus — ${S.prefix}`;
+  $("#cc-text").textContent = `smart-campus · ${S.prefix}`;
+  $("#sb-prefix").textContent = `⇄ ${S.prefix}`;
+  renderStats(stats);
+
+  devices.forEach(upsertDevice);
+  buildLayout();
+  renderCounts();
+  renderConn();
+
+  openEvents();                                          // 기록을 읽는 동안 온 reading 은 queue 에 모인다
+  await loadHistory();
+  S.ready = true;
+  for (const r of S.queue.splice(0)) onReading(r);       // 겹치는 seq 는 addReading 이 걸러 낸다
+  redrawVisible();
+
+  tick();
+  setInterval(tick, 1000);
+  setInterval(refreshStats, 5000);
+}
+
+boot().catch(onFatal);

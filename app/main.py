@@ -194,7 +194,7 @@ async def events(_user: dict = Depends(auth.sse_user)):
 @api.get("/stats")
 def stats(_user: dict = Depends(auth.current_user)):
     """(계약 외 추가) 수신 · 저장 · 중복 · 버린 메시지 개수. 장애 진단과 대시보드용."""
-    return {"mqtt_connected": bridge.connected, "db_written": store.written,
+    return {"topic_prefix": config.TOPIC_PREFIX, "mqtt_connected": bridge.connected, "db_written": store.written,
             "sse_clients": len(broadcaster.clients), "sse_dropped": broadcaster.dropped,
             "alerts_created": alert_engine.created, "commands_published": cmd_mgr.sent, **ingest.stats()}
 
