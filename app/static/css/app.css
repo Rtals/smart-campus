@@ -230,10 +230,14 @@ button.sb:hover, .sb:hover { background: rgba(255, 255, 255, .12); color: var(--
 .chart { width: 100%; height: 110px; display: block; margin-top: 2px; }
 .t-foot { display: flex; align-items: center; font-size: 11px; color: var(--fg-dim); }
 .t-foot .lim { color: #f14c4c99; font-family: var(--mono); }
-/* 빨간 값 = 지금 값이 기준을 넘음 / 빨간 테두리 = 서버 경보 구간이 진행 중 (60초 안에 다시 넘으면 같은 구간) */
+/* 빨간 값 = 지금 값이 기준을 넘음 / 빨간 테두리 + 경보 글자 = 그 값으로 서버가 낸 경보가 있음. 기준 아래로 돌아오면 둘 다 꺼진다 */
 .tile.over .value { color: var(--err); }
 .tile.alerting, .tile.alerting:hover { border-color: var(--err); box-shadow: inset 0 0 0 1px #f14c4c55; }
-.t-alert { font: 11px var(--mono); color: var(--err); white-space: nowrap; }
+/* 경보 글자는 제목 아래 한 줄. 경보가 없어도 자리를 비워 두어 켜지고 꺼질 때 타일 높이가 변하지 않게 한다 */
+.t-alert {
+  min-width: 0; min-height: 14px; font: 11px/14px var(--mono); color: var(--err);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .tile.active .value { color: var(--info); }
 .tile.stale .t-status, .tile.stale .seen { color: var(--warn); }
 .tile.offline .t-status, .tile.offline .seen { color: var(--err); }

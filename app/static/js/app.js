@@ -105,7 +105,7 @@ function upsertDevice(d) {
     dev = { device_id: d.device_id, type: d.type, room: d.room, status: d.status || "online",
             last_seen: d.last_seen ?? null, data: null, lastSeq: null, els: {},
             alert: null,      // 이 기기의 가장 최근 경보
-            lastOver: 0 };    // 경보 조건을 마지막으로 만족한 시각 (서버 수신 시각)
+            over: false };    // 지금 값이 경보 조건을 만족하는가
     S.devices.set(d.device_id, dev);
     S.layoutDirty = true;
     return dev;
@@ -128,7 +128,10 @@ function addReading(dev, r) {
   for (const spec of TILES[dev.type] || []) {
     const v = spec.value(r.data);
     if (typeof v !== "number" || !Number.isFinite(v)) continue;
-    if (spec.over && spec.over(v, r.data)) dev.lastOver = Math.max(dev.lastOver, r.received_at);
+    if (spec.alert) {
+      if (spec.over) dev.over = spec.over(v, r.data);
+      else if (v !== 1) dev.over = false;   // door: 조건이 "열린 시간"이라 올리는 건 refreshClocks, 닫히면 여기서 바로 내린다
+    }
     const key = tileKey(dev, spec);
     if (!S.series.has(key)) S.series.set(key, []);
     const pts = S.series.get(key);
@@ -177,10 +180,10 @@ function makeTile(dev, spec) {
     h("div", { class: "t-head" },
       h("span", { class: "lbl" }, spec.label),
       h("span", { class: "t-status" }),
-      h("span", { class: "t-alert" }),
       h("span", { class: "grow" }),
       h("i", { class: "dot" }),
       h("code", {}, dev.device_id)),
+    h("div", { class: "t-alert" }),
     h("div", { class: "value" }, h("span", { class: "v" }, "—"), h("span", { class: "u" }, spec.unit || "")),
     h("div", { class: "sub" }),
     canvas,
@@ -311,7 +314,7 @@ function refreshDevice(dev) {
       el.querySelector(".sub").textContent = spec.sub ? spec.sub(d) : "";
       const lim = spec.limit ? spec.limit(d) : null;
       chart.limit = Number.isFinite(lim) ? lim : null;
-      el.classList.toggle("over", !!spec.over && spec.over(spec.value(d), d));
+      el.classList.toggle("over", !!spec.alert && dev.over);
       if (spec.kind === "state") el.classList.toggle("active", spec.value(d) === 1);
     }
     markDirty(tile);
@@ -330,13 +333,12 @@ function refreshClocks(now) {
         while (i > 0 && pts[i - 1].v === 1) i--;
         const open = now - pts[i].t;
         el.querySelector(".sub").textContent = `${dur(open)}째 열림`;
-        const long = open >= 120 * 1000;                   // 계약: 열린 채 120초면 경보 조건
-        el.classList.toggle("over", long);
-        if (long) dev.lastOver = now;
+        dev.over = open >= 120 * 1000;                     // 계약: 열린 채 120초면 경보 조건
       } else {
         el.querySelector(".sub").textContent = "";
-        el.classList.remove("over");
+        dev.over = false;
       }
+      el.classList.toggle("over", dev.over);
     }
   }
 }
@@ -512,9 +514,9 @@ function brief(r) {
 
 // ---------------------------------------------------------------- 경보
 // 경보는 서버가 낸다 (계약 5절). 화면은 /alerts(오늘 것) + SSE alert 를 받아 목록 · 표시만 한다.
-// "경보 진행 중" = 그 기기에 경보가 있고, 경보 조건을 마지막으로 만족한 지 MERGE_GAP_MS 안.
-// → 계약의 구간 규칙과 같다: 기준 아래로 돌아와도 60초 안에 다시 넘으면 같은 구간이고, 60초가 지나면 구간이 끝난다.
-const MERGE_GAP_MS = 60 * 1000;
+// 경보 표시(빨간 테두리 · ⚠ · "진행 중")는 그 기기에 경보가 있고 "지금 값"이 경보 조건을 만족할 때만 켠다.
+// 값이 기준 아래로 돌아오면 바로 내린다 — 경보 기록은 목록에 그대로 남는다.
+// (계약의 "60초 안에 다시 넘으면 같은 구간"은 서버가 경보를 몇 건 낼지 정하는 규칙이고, 화면 표시와는 상관없다.)
 const LIST_REFRESH_MS = 30 * 1000;    // "n분 전" 글자를 이 간격으로 다시 그린다
 let lastListRender = 0;
 
@@ -540,14 +542,14 @@ async function loadAlerts() {
   renderAlertMarks();
 }
 
-const isAlerting = (dev, now) => !!dev.alert && now - dev.lastOver <= MERGE_GAP_MS;
+const isAlerting = (dev) => !!dev.alert && dev.over;
 
 /** 타일 테두리 · 탭 ⚠ · 트리 기기 이름 · 활동 표시줄 개수를 지금 상태에 맞춘다 (1초마다 + 값이 올 때마다) */
 function renderAlertMarks(now = serverNow()) {
   const rooms = new Set();
   const live = [];
   for (const dev of S.devices.values()) {
-    const on = isAlerting(dev, now);
+    const on = isAlerting(dev);
     if (on) { rooms.add(dev.room); live.push(dev.device_id); }
     dev.els.treeLi?.classList.toggle("alerting", on);
     for (const spec of TILES[dev.type] || []) {
@@ -585,7 +587,7 @@ function renderAlertList(now = serverNow()) {
     const list = byRoom.get(room);
     const liveN = list.filter((a) => {
       const dev = S.devices.get(a.device_id);
-      return !!dev && dev.alert?.alert_id === a.alert_id && isAlerting(dev, now);
+      return !!dev && dev.alert?.alert_id === a.alert_id && isAlerting(dev);
     }).length;
     rows.push(h("div", { class: "alert-group", onclick: () => openRoom(room) },
       foldChev("alerts", room), h("span", { class: "ficon" }, "#"), room,
@@ -595,7 +597,7 @@ function renderAlertList(now = serverNow()) {
     if (fold.alerts.has(room)) continue;
     for (const a of list) {
       const dev = S.devices.get(a.device_id);
-      const on = !!dev && dev.alert?.alert_id === a.alert_id && isAlerting(dev, now);
+      const on = !!dev && dev.alert?.alert_id === a.alert_id && isAlerting(dev);
       rows.push(h("div", {
         class: `alert-item${on ? " live" : ""}`, onclick: () => openRoom(room),
         title: `${a.alert_id} · 구간 시작 ${hhmmssms(a.started_at)} · 경보 생성 ${hhmmssms(a.created_at)}`,
@@ -710,7 +712,7 @@ function tick() {
   const now = serverNow();
   $("#sb-clock").textContent = hhmmss(now);
   refreshClocks(now);
-  renderAlertMarks(now);                                 // 60초가 지나 끝난 경보 구간은 표시를 내린다
+  renderAlertMarks(now);                                 // 문 열림 120초처럼 시간만 흘러도 바뀌는 경보 표시
   redrawVisible();                                       // 시간이 흐르면 그래프도 왼쪽으로 흐른다
 }
 

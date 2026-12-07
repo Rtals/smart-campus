@@ -30,7 +30,7 @@ function imuPeak(data) {
   text   : data → 타일의 큰 글자
   sub    : data → 타일의 작은 설명 (선택)
   limit  : data → 기준선 값 (선택), over: (값, data) → 기준을 넘었는가
-  alert  : 이 값에서 나는 경보 type (선택). 경보 구간이 진행 중이면 이 타일에 빨간 테두리
+  alert  : 이 값에서 나는 경보 type (선택). 경보가 있고 지금 값이 조건을 만족하는 동안 이 타일에 빨간 테두리
   gapMs  : 이 간격보다 오래 데이터가 없으면 선을 끊는다 (끊김 · 멈춤이 그래프에 드러나게)
 */
 export const TILES = {
