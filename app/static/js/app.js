@@ -74,7 +74,21 @@ const serverNow = () => Date.now() + S.skew;
 const tileKey = (dev, spec) => `${dev.device_id}|${spec.key}`;
 
 // ---------------------------------------------------------------- 로그인
+// 로그인 창이 뜨면 실시간 갱신(1초 시계 · 5초 통계 · SSE)을 모두 멈춘다. 로그인에 성공하면 새로고침으로 다시 시작한다.
+// 멈추지 않으면 5초마다 /stats 가 401 을 받아 showLogin 을 또 부르고, 입력 중인 칸의 포커스를 빼앗는다.
+let timers = [];
+let es = null;
+
+function stopLive() {
+  timers.forEach(clearInterval);
+  timers = [];
+  es?.close();
+  es = null;
+}
+
 function showLogin(msg = "") {
+  stopLive();
+  if (!$("#login").hidden) return;                       // 이미 떠 있으면 문구 · 포커스를 건드리지 않는다
   $("#login").hidden = false;
   $("#login-error").textContent = msg;
   $("#login-user").focus();
@@ -634,7 +648,7 @@ function onStatus(s) {
 }
 
 function openEvents() {
-  const es = api.events();
+  es = api.events();
   es.addEventListener("open", () => {
     const again = S.everConnected && !S.connected;
     S.connected = true;
@@ -649,7 +663,7 @@ function openEvents() {
     try {
       await api.get("/auth/me");                         // 401 이면 토큰 문제 → 로그인으로
     } catch (e) {
-      if (e instanceof api.AuthError) { es.close(); showLogin("세션이 만료되었습니다. 다시 로그인하세요."); }
+      if (e instanceof api.AuthError) showLogin("세션이 만료되었습니다. 다시 로그인하세요.");
     }
   });
   es.addEventListener("reading", (e) => {
@@ -753,8 +767,7 @@ async function boot() {
   redrawVisible();
 
   tick();
-  setInterval(tick, 1000);
-  setInterval(refreshStats, 5000);
+  timers = [setInterval(tick, 1000), setInterval(refreshStats, 5000)];
 }
 
 boot().catch(onFatal);
