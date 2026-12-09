@@ -22,6 +22,26 @@ export async function get(path) {
   return res.json();
 }
 
+/** 서버가 2xx 가 아닌 응답을 줬을 때. status 로 403 · 404 · 422 를 구분한다. */
+export class HttpError extends Error {
+  constructor(status, path) { super(`${status} ${path}`); this.status = status; }
+}
+
+/** JSON 본문 POST. headers 로 Idempotency-Key 같은 헤더를 더 붙인다. */
+export async function post(path, body, headers = {}) {
+  const res = await fetch(BASE + path, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token()}`, "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+  if (res.status === 401) {
+    setToken(null);
+    throw new AuthError("unauthorized");
+  }
+  if (!res.ok) throw new HttpError(res.status, path);
+  return res.json();
+}
+
 /** 성공하면 {access_token, role}, 비밀번호가 틀리면 null. */
 export async function login(username, password) {
   const res = await fetch(BASE + "/auth/login", {

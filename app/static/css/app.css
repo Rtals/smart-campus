@@ -115,9 +115,49 @@ code { font: 12px var(--mono); color: var(--var); }
 .alert-group .live-tag { margin-left: 4px; }
 .tree .dev { padding-left: 34px; }
 .tree .dev .note { margin-left: auto; }
-.vent-card { margin: 4px 12px 12px; padding: 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--editor); display: grid; gap: 8px; }
-.vent-card .row { display: flex; align-items: center; gap: 8px; }
-.state { font: 12px var(--mono); color: var(--type); }
+/* 제어: 환기장치 카드 (스위치는 manager 만) */
+.vent-card { margin: 4px 12px 8px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--editor); display: grid; gap: 6px; }
+.vent-card .row { display: flex; align-items: center; gap: 8px; min-height: 20px; white-space: nowrap; }
+.vent-card .row code { color: var(--fg); }
+.vroom { color: var(--fg-muted); font-size: 12px; cursor: pointer; }
+.vroom:hover { color: var(--fg); text-decoration: underline; }
+.vroom .ficon { margin-right: 2px; }
+.vstate { font: 600 13px var(--mono); color: var(--fg-muted); }
+.vstate.on { color: var(--info); }
+.vpower { font: 12px var(--mono); color: var(--num); }
+.vnote { font-size: 11.5px; color: var(--fg-muted); }
+.vnote:empty { display: none; }
+.vent-card.stale .vnote { color: var(--warn); }
+.vent-card.offline .vnote { color: var(--err); }
+/* 토글 스위치 (VS Code 설정 화면 느낌) */
+.switch { position: relative; width: 34px; height: 18px; flex: none; border-radius: 9px; background: #3c3c3c; border: 1px solid #4a4a4a; transition: background .15s, border-color .15s; }
+.switch .knob { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #c5c5c5; transition: transform .15s; }
+.switch.on { background: var(--accent); border-color: var(--accent); }
+.switch.on .knob { transform: translateX(16px); background: #fff; }
+.switch:not(:disabled):hover { border-color: #6a6a6a; }
+.switch.on:not(:disabled):hover { background: #026ec1; }
+.switch:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.switch:disabled { cursor: default; opacity: .45; }
+.switch.busy { opacity: .7; }
+.switch.busy .knob { animation: knob-pulse .9s ease-in-out infinite; }
+@keyframes knob-pulse { 50% { opacity: .35; } }
+/* 제어: 최근 명령 (결과별 왼쪽 줄 색) */
+.cmd-list { padding-bottom: 8px; }
+.cmd-item { padding: 4px 12px 5px 18px; border-left: 2px solid transparent; display: grid; gap: 1px; }
+.cmd-item:hover { background: var(--hover); }
+.cmd-item .c1, .cmd-item .c2 { display: flex; align-items: center; gap: 6px; white-space: nowrap; min-width: 0; }
+.cmd-item .time, .cmd-item .took { font: 11px var(--mono); color: var(--fg-dim); flex: none; }
+.cmd-item .act-name { font: 12px var(--mono); color: var(--kw); }
+.cmd-item .c2 { font-size: 11.5px; }
+.cmd-item .res { font-family: var(--mono); }
+.cmd-item.pending { border-left-color: var(--warn); }
+.cmd-item.pending .res { color: var(--warn); }
+.cmd-item.acked { border-left-color: var(--ok); }
+.cmd-item.acked .res { color: var(--ok); }
+.cmd-item.state_confirmed { border-left-color: var(--type); }
+.cmd-item.state_confirmed .res { color: var(--type); }
+.cmd-item.failed { border-left-color: var(--err); background: #f14c4c0d; }
+.cmd-item.failed .res { color: var(--err); }
 .placeholder { margin: 4px 12px; padding: 10px; border: 1px dashed var(--border); color: var(--fg-dim); font-size: 12px; }
 .kv { margin: 4px 0; display: grid; grid-template-columns: 1fr auto; }
 .kv dt, .kv dd { margin: 0; height: 22px; display: flex; align-items: center; }
@@ -209,10 +249,15 @@ button.sb:hover, .sb:hover { background: rgba(255, 255, 255, .12); color: var(--
 .toast .i { color: var(--info); }
 .toast .icon-btn { margin-left: auto; }
 
-/* 좁은 화면: 사이드바 숨김 */
+/* 좁은 화면: 사이드바는 평소 숨기고, 활동 표시줄 아이콘을 누르면 편집기 위에 겹쳐 띄운다 (같은 아이콘 · 편집기를 누르면 닫힘) */
 @media (max-width: 900px) {
-  .workbench { grid-template-columns: 48px minmax(0, 1fr); }
+  .workbench { position: relative; grid-template-columns: 48px minmax(0, 1fr); }
   .sidebar { display: none; }
+  body.side-open .sidebar {
+    display: block; position: absolute; top: 0; bottom: 0; left: 48px; width: 260px; z-index: 10;
+    box-shadow: 4px 0 12px rgba(0, 0, 0, .45);
+  }
+  body:not(.side-open) .act.on { border-left-color: transparent; }
   .titlebar { grid-template-columns: auto 1fr auto; }
 }
 
@@ -238,7 +283,6 @@ button.sb:hover, .sb:hover { background: rgba(255, 255, 255, .12); color: var(--
   min-width: 0; min-height: 14px; font: 11px/14px var(--mono); color: var(--err);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.tile.active .value { color: var(--info); }
 .tile.stale .t-status, .tile.stale .seen { color: var(--warn); }
 .tile.offline .t-status, .tile.offline .seen { color: var(--err); }
 .tile.stale .value, .tile.offline .value { opacity: .5; }

@@ -8,9 +8,9 @@
      → 기록과 실시간이 겹치는 부분은 seq 로 걸러 같은 점을 두 번 찍지 않는다
   5) 이후는 SSE: reading → 값 · 그래프, status → 상태 점. 끊겼다 다시 붙으면 기록을 다시 읽어 빈 곳을 메운다
 */
-import * as api from "./api.js";
-import { Chart } from "./chart.js";
-import { ALERT_NAME, TILES, TYPE_NAME, TYPE_ORDER } from "./metrics.js";
+import * as api from "./api.js?v=2";
+import { Chart } from "./chart.js?v=2";
+import { ALERT_NAME, TILES, TYPE_NAME, TYPE_ORDER } from "./metrics.js?v=2";
 
 const WINDOW_MS = 10 * 60 * 1000;      // 그래프에 보이는 시간
 const IMU_HISTORY_MS = 2 * 60 * 1000;  // imu 는 초당 5건이라 처음 읽는 기록을 줄인다
@@ -69,7 +69,11 @@ const S = {
   everConnected: false,
   skew: 0,              // 서버 시계 - 브라우저 시계 (ms). 그래프 오른쪽 끝을 서버 시각에 맞춘다
   skewInit: false,
+  commands: [],         // /commands 로 읽은 최근 명령 (최신순)
+  cmdLocal: [],         // 서버에 기록되지 않은 실패 (HTTP 오류 · 연결 실패) — 화면에만 남긴다
+  pending: new Map(),   // device_id → { action, t0 }  응답을 기다리는 명령
 };
+const isManager = () => S.me?.role === "manager";
 const serverNow = () => Date.now() + S.skew;
 const tileKey = (dev, spec) => `${dev.device_id}|${spec.key}`;
 
@@ -284,6 +288,7 @@ function buildLayout() {
     S.rooms.set(room, { tabDot, tabAlert });
   }
   applyTreeFold();
+  buildControl();
   openRoom(S.activeRoom);
   S.devices.forEach(refreshDevice);
 }
@@ -312,6 +317,7 @@ function refreshDevice(dev) {
   setDot(dev.els.treeDot, dev.status);
   setDot(dev.els.headDot, dev.status);
   setDot(dev.els.termDot, dev.status);
+  if (dev.type === "vent") updateVentCard(dev);
   if (dev.els.treeLi) dev.els.treeLi.title = dev.last_seen ? `마지막 수신 ${hhmmss(dev.last_seen)}` : "수신 기록 없음";
   for (const spec of TILES[dev.type] || []) {
     const tile = S.tiles.get(tileKey(dev, spec));
@@ -329,7 +335,6 @@ function refreshDevice(dev) {
       const lim = spec.limit ? spec.limit(d) : null;
       chart.limit = Number.isFinite(lim) ? lim : null;
       el.classList.toggle("over", !!spec.alert && dev.over);
-      if (spec.kind === "state") el.classList.toggle("active", spec.value(d) === 1);
     }
     markDirty(tile);
   }
@@ -628,6 +633,145 @@ function renderAlertList(now = serverNow()) {
   box.replaceChildren(...rows);
 }
 
+// ---------------------------------------------------------------- 제어 (환기장치)
+// 명령은 POST /devices/{id}/commands 로 보내고, 서버가 결론(acked · state_confirmed · failed)을 낼 때까지
+// 응답을 기다린다 (서버는 12초 안에 답한다). 그동안 스위치는 잠그고, 명령 기록 맨 위에 "대기 중" 줄을 둔다.
+// 스위치 위치는 언제나 "환기장치가 보고한 상태"(dev.data.state)를 따른다 — 누른 쪽이 아니라 실제 상태다.
+// 제어 탭은 manager 에게만 있다. viewer 는 활동 표시줄에서 탭 자체를 지운다 (서버도 viewer 명령은 403 으로 막는다).
+const CMD_SHOW = 20;                   // 명령 기록에 보이는 줄 수
+const RESULT_NAME = { pending: "대기 중", acked: "acked", state_confirmed: "state_confirmed", failed: "failed" };
+
+/** 같은 클릭이 두 번 전송돼도 서버가 한 번만 실행하게 하는 키 (계약의 Idempotency-Key) */
+const newKey = () => (crypto.randomUUID ? crypto.randomUUID()
+  : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`);
+
+/** 환기장치 카드 목록을 /devices 결과로 다시 만든다 (기기 구성이 바뀔 때마다 buildLayout 이 부른다). */
+function buildControl() {
+  if (!isManager()) return;
+  const vents = [...S.devices.values()].filter((d) => d.type === "vent")
+    .sort((a, b) => a.room.localeCompare(b.room) || a.device_id.localeCompare(b.device_id));
+  $("#vent-count").textContent = vents.length ? `${vents.length}대` : "";
+  const box = $("#vent-list");
+  if (!vents.length) { box.replaceChildren(h("div", { class: "placeholder" }, "환기장치가 없습니다.")); return; }
+  box.replaceChildren(...vents.map((dev) => {
+    const e = dev.els;
+    e.ventDot = h("i", { class: "dot" });
+    e.ventState = h("span", { class: "vstate" }, "—");
+    e.ventPower = h("span", { class: "vpower" });
+    e.ventSeen = h("span", { class: "note" });
+    e.ventSwitch = h("button", {
+      class: "switch", role: "switch", "aria-checked": "false",
+      onclick: () => sendCommand(dev),
+    }, h("span", { class: "knob" }));
+    e.ventNote = h("div", { class: "vnote" });
+    e.ventCard = h("div", { class: "vent-card", dataset: { device: dev.device_id } },
+      h("div", { class: "row" },
+        e.ventDot, h("code", {}, dev.device_id),
+        h("span", { class: "vroom", title: "이 방 열기", onclick: () => openRoom(dev.room) },
+          h("span", { class: "ficon" }, "#"), dev.room),
+        h("span", { class: "grow" }), e.ventSwitch),
+      h("div", { class: "row" }, e.ventState, e.ventPower, h("span", { class: "grow" }), e.ventSeen),
+      e.ventNote);
+    return e.ventCard;
+  }));
+  S.devices.forEach((d) => { if (d.type === "vent") updateVentCard(d); });
+}
+
+/** 카드 하나를 지금 값 · 상태 · 진행 중인 명령에 맞춘다. */
+function updateVentCard(dev) {
+  const e = dev.els;
+  if (!e.ventCard) return;
+  setDot(e.ventDot, dev.status);
+  const state = dev.data?.state;
+  const on = state === "on";
+  e.ventState.textContent = state ? state.toUpperCase() : "—";
+  e.ventState.classList.toggle("on", on);
+  e.ventPower.textContent = dev.data ? `${dev.data.power} W` : "";
+  e.ventCard.classList.toggle("stale", dev.status === "stale");
+  e.ventCard.classList.toggle("offline", dev.status === "offline");
+  const p = S.pending.get(dev.device_id);
+  const shown = p ? p.action === "on" : on;               // 처리 중에는 보내는 쪽으로 옮겨 두고 흐리게
+  e.ventSwitch.classList.toggle("on", shown);
+  e.ventSwitch.classList.toggle("busy", !!p);
+  e.ventSwitch.disabled = !!p || !state;                  // 상태를 모르면 무엇을 보낼지 정할 수 없다
+  e.ventSwitch.setAttribute("aria-checked", String(shown));
+  e.ventSwitch.title = p ? "명령 처리 중…" : !state ? "상태 수신 대기 중" : on ? "끄기 (off 명령)" : "켜기 (on 명령)";
+  e.ventNote.textContent = p ? `${p.action} 명령 처리 중…` : "";
+  if (dev.status !== "online" && !p) e.ventNote.textContent = `${dev.status} — 명령이 실패할 수 있습니다`;
+}
+
+function refreshControlClocks(now) {
+  for (const dev of S.devices.values()) {
+    if (dev.type !== "vent" || !dev.els.ventSeen) continue;
+    dev.els.ventSeen.textContent = dev.last_seen ? ago(now - dev.last_seen) : "수신 기록 없음";
+  }
+  if (S.pending.size) renderCommands(now);                // 대기 중 줄의 경과 시간
+}
+
+async function sendCommand(dev) {
+  if (S.pending.has(dev.device_id) || !dev.data?.state) return;
+  const action = dev.data.state === "on" ? "off" : "on";
+  S.pending.set(dev.device_id, { action, t0: serverNow() });
+  updateVentCard(dev);
+  renderCommands();
+  try {
+    const res = await api.post(`/devices/${encodeURIComponent(dev.device_id)}/commands`, { action },
+      { "Idempotency-Key": newKey() });
+    // 응답의 state 는 서버가 확인한 상태다. 다음 측정값이 오기 전에도 스위치가 바로 맞게 반영한다
+    if (res.state && dev.data) dev.data = { ...dev.data, state: res.state };
+  } catch (err) {
+    if (err instanceof api.AuthError) { S.pending.delete(dev.device_id); onFatal(err); return; }
+    const why = err instanceof api.HttpError ? `오류 ${err.status}` : "연결 실패";
+    S.cmdLocal.unshift({ device_id: dev.device_id, action, result: "failed", note: why,
+                         created_at: S.pending.get(dev.device_id).t0, finished_at: serverNow() });
+    S.cmdLocal.length = Math.min(S.cmdLocal.length, CMD_SHOW);
+  } finally {
+    S.pending.delete(dev.device_id);
+    refreshDevice(dev);                                   // 카드 스위치 + 방 화면의 환기 타일
+  }
+  await loadCommands();
+}
+
+async function loadCommands() {
+  if (!isManager()) return;
+  try {
+    S.commands = (await api.get(`/commands?limit=${CMD_SHOW}`)).items;
+  } catch (e) {
+    if (e instanceof api.AuthError) { onFatal(e); return; }
+    console.warn("명령 기록 읽기 실패", e);
+  }
+  renderCommands();
+}
+
+/** 최근 명령: 대기 중인 것 → 서버 기록 + 화면에서만 실패한 것 (최신순) */
+function renderCommands(now = serverNow()) {
+  if (!isManager()) return;
+  $("#cmd-section").hidden = false;
+  const waiting = [...S.pending].map(([device_id, p]) => (
+    { device_id, action: p.action, result: "pending", created_at: p.t0, requested_by: S.me.username }));
+  const done = [...S.commands, ...S.cmdLocal].sort((a, b) => b.created_at - a.created_at).slice(0, CMD_SHOW);
+  const items = [...waiting, ...done];
+  const box = $("#cmd-list");
+  if (!items.length) { box.replaceChildren(h("div", { class: "placeholder" }, "아직 보낸 명령이 없습니다.")); return; }
+  box.replaceChildren(...items.map((c) => {
+    const took = c.result === "pending" ? now - c.created_at : c.finished_at - c.created_at;
+    const tip = [c.cmd_id, c.requested_by && `요청 ${c.requested_by}`, c.retried ? "재전송 1회" : null,
+                 c.late_ack_at ? `늦은 ack ${hhmmssms(c.late_ack_at)}` : null, c.note].filter(Boolean).join(" · ");
+    return h("div", { class: `cmd-item ${c.result}`, title: tip || null },
+      h("div", { class: "c1" },
+        h("span", { class: "time" }, hhmmss(c.created_at)),
+        h("code", {}, c.device_id),
+        h("span", { class: "act-name" }, c.action),
+        h("span", { class: "grow" }),
+        h("span", { class: "took" }, `${(Math.max(0, took) / 1000).toFixed(1)}초`)),
+      h("div", { class: "c2" },
+        h("span", { class: "res" }, c.note ? `${RESULT_NAME[c.result]} (${c.note})` : RESULT_NAME[c.result] || c.result),
+        c.state && c.result !== "pending" ? h("span", { class: "note" }, `→ ${c.state}`) : null,
+        h("span", { class: "grow" }),
+        c.requested_by ? h("span", { class: "note" }, c.requested_by) : null));
+  }));
+}
+
 // ---------------------------------------------------------------- SSE
 function onReading(r) {
   const dev = upsertDevice({ device_id: r.device_id, type: r.type, room: r.room });
@@ -714,11 +858,20 @@ async function refreshStats() {
 
 // ---------------------------------------------------------------- 고정 UI (활동 표시줄)
 const pick = (sel, key, val) => $$(sel).forEach((el) => el.classList.toggle("on", el.dataset[key] === val));
+const narrow = matchMedia("(max-width: 900px)");      // CSS 의 좁은 화면 기준과 같게
+const setSide = (open) => document.body.classList.toggle("side-open", open);
 $$(".act[data-view]").forEach((b) => b.addEventListener("click", () => {
+  if (narrow.matches) {                                  // 좁은 화면: 겹쳐 뜬 사이드바 열기 · 닫기 (같은 아이콘을 다시 누르면 닫힘)
+    const open = document.body.classList.contains("side-open");
+    setSide(!(open && b.classList.contains("on")));
+  }
   pick(".act[data-view]", "view", b.dataset.view);
   pick(".view", "view", b.dataset.view);
   if (b.dataset.view === "system") refreshStats();
+  if (b.dataset.view === "control") loadCommands();      // 다른 manager 가 보낸 명령도 열 때마다 반영
 }));
+$(".main").addEventListener("pointerdown", () => setSide(false));      // 편집기를 누르면 겹친 사이드바를 닫는다
+narrow.addEventListener("change", () => setSide(false));
 new ResizeObserver(() => redrawVisible()).observe($("#editor-body"));
 
 // ---------------------------------------------------------------- 시작
@@ -726,6 +879,7 @@ function tick() {
   const now = serverNow();
   $("#sb-clock").textContent = hhmmss(now);
   refreshClocks(now);
+  refreshControlClocks(now);
   renderAlertMarks(now);                                 // 문 열림 120초처럼 시간만 흘러도 바뀌는 경보 표시
   redrawVisible();                                       // 시간이 흐르면 그래프도 왼쪽으로 흐른다
 }
@@ -746,6 +900,7 @@ async function boot() {
   $("#login").hidden = true;
   $("#user").textContent = `${S.me.username} · ${S.me.role}`;
   document.body.classList.add(`role-${S.me.role}`);
+  if (!isManager()) $$('[data-view="control"]').forEach((el) => el.remove());   // 아이콘 · 사이드바 칸 모두
 
   const [stats, devices] = await Promise.all([api.get("/stats"), api.get("/devices")]);
   S.prefix = stats.topic_prefix || "";
@@ -762,6 +917,7 @@ async function boot() {
   openEvents();                                          // 기록을 읽는 동안 온 reading 은 queue 에 모인다
   await loadHistory();
   await loadAlerts();
+  await loadCommands();
   S.ready = true;
   for (const r of S.queue.splice(0)) onReading(r);       // 겹치는 seq 는 addReading 이 걸러 낸다
   redrawVisible();

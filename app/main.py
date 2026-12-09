@@ -199,5 +199,15 @@ def stats(_user: dict = Depends(auth.current_user)):
             "alerts_created": alert_engine.created, "commands_published": cmd_mgr.sent, **ingest.stats()}
 
 
+class NoCacheStatic(StaticFiles):
+    """화면 파일에 Cache-Control: no-cache 를 붙인다. 브라우저는 캐시를 쓰기 전에 매번 ETag 로 바뀌었는지 묻는다
+    (안 바뀌면 304). 붙이지 않으면 브라우저가 스스로 유효 기간을 정해, 앱을 고친 뒤에도 예전 JS 를 쓴다."""
+
+    async def get_response(self, path, scope):
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
 app.include_router(api)
-app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="static")
+app.mount("/", NoCacheStatic(directory=Path(__file__).parent / "static", html=True), name="static")

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Smart Campus</title>
-  <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/app.css?v=2">
 </head>
 <body>
 
@@ -67,7 +67,12 @@
 
     <section class="view" data-view="control">
       <div class="view-title">제어</div>
-      <div class="placeholder">환기장치 제어는 다음 단계에서 연결합니다.</div>
+      <div class="section-head">▾ 환기장치 <span class="note" id="vent-count"></span></div>
+      <div id="vent-list"></div>
+      <div id="cmd-section" hidden>
+        <div class="section-head">▾ 최근 명령</div>
+        <div class="cmd-list" id="cmd-list"></div>
+      </div>
     </section>
 
     <section class="view" data-view="system">
@@ -115,6 +120,8 @@
   <span class="sb" id="sb-clock">--:--:--</span>
 </footer>
 
-<script type="module" src="js/app.js"></script>
+<!-- ?v=2: Cache-Control 을 붙이기 전에 브라우저가 저장해 둔 예전 JS · CSS 를 피하려고 주소를 한 번 바꿨다.
+     이제 서버가 no-cache 를 보내므로, 파일을 고쳐도 이 숫자를 다시 올릴 필요는 없다. -->
+<script type="module" src="js/app.js?v=2"></script>
 </body>
 </html>
