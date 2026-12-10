@@ -1,6 +1,7 @@
 /* 대시보드 — VS Code "Dark Modern" 테마.
    제목 표시줄 · 활동 표시줄 · 사이드바 · 편집기(방마다 탭) · 아래 터미널(센서별 로그) · 상태 표시줄. */
 :root {
+  color-scheme: dark;
   /* Dark Modern 기본 색 */
   --editor: #1f1f1f;
   --chrome: #181818;        /* 제목줄 · 활동 표시줄 · 사이드바 · 상태 표시줄 */
@@ -71,8 +72,20 @@ code { font: 12px var(--mono); color: var(--var); }
 .chip { height: 22px; padding: 0 8px; border-radius: 4px; display: inline-flex; align-items: center; color: var(--fg-muted); font-size: 12px; }
 .chip.btn:hover { background: rgba(90, 93, 94, .31); color: var(--fg); }
 
+/* 스크롤바: 마우스를 올리거나 끌어도 모양이 바뀌지 않게 고정 (macOS 기본 스크롤바는 올리면 밝은 배경 + 굵은 막대로 바뀐다) */
+::-webkit-scrollbar { width: 8px; height: 8px; background: transparent; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+/* 막대는 평소에 숨기고, 사용자가 스크롤하는 동안(휠 · 스크롤바 끌기 · 키보드)만 보인다 — app.js 가 그 동안 .scrolling 을 붙인다 */
+::-webkit-scrollbar-thumb,
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active { background: transparent; border-radius: 0; }
+.scrolling::-webkit-scrollbar-thumb { background: rgba(121, 121, 121, .4); }
+/* 위 스크롤바는 폭(8px)을 차지하므로, 스크롤이 생기고 없어질 때 내용 폭이 바뀌지 않게 자리를 늘 비워 둔다
+   (편집기에 스크롤이 생기는 순간 폭이 줄어 한 줄의 타일 개수가 바뀌던 문제) */
+.editor-body, .sidebar, .pane-log { scrollbar-gutter: stable; }
+
 /* 작업 영역: 활동 표시줄 | 사이드바 | 편집기 */
-.workbench { display: grid; grid-template-columns: 48px 260px minmax(0, 1fr); min-height: 0; }
+.workbench { position: relative; display: grid; grid-template-columns: 48px 260px minmax(0, 1fr); min-height: 0; }
 
 /* ② 활동 표시줄 */
 .activitybar { display: flex; flex-direction: column; background: var(--chrome); border-right: 1px solid var(--border); }
@@ -89,6 +102,23 @@ code { font: 12px var(--mono); color: var(--var); }
 
 /* ③ 사이드바 */
 .sidebar { background: var(--chrome); border-right: 1px solid var(--border); overflow: auto; }
+/* 사이드바 열고 닫는 탭: 사이드바 오른쪽 면 세로 가운데에 붙은 사다리꼴 (사이드바에 붙은 쪽이 넓고, 바깥으로 갈수록 위 · 아래가 좁아진다).
+   사이드바의 오른쪽 테두리선(1px)을 덮어 사이드바와 한 덩어리로 보이게 하고, 바깥쪽 세 변에만 같은 색 테두리를 두른다.
+   모양은 안쪽 span 을 clip-path 로 자르고, 테두리는 바깥 button 의 drop-shadow 로 그린다 (같은 요소에 두면 그림자도 잘린다). */
+.side-toggle {
+  position: absolute; top: 50%; left: 307px; z-index: 11; transform: translateY(-50%);
+  padding: 0; background: none;
+  filter: drop-shadow(1px 0 0 var(--input-border)) drop-shadow(0 -1px 0 var(--input-border)) drop-shadow(0 1px 0 var(--input-border));
+}
+.side-tab {
+  width: 15px; height: 56px; display: grid; place-items: center;
+  background: var(--chrome); color: var(--fg-muted); font-size: 11px; line-height: 1;
+  clip-path: polygon(0 0, 100% 8px, 100% calc(100% - 8px), 0 100%);
+}
+.side-toggle:hover .side-tab { background: var(--select); color: var(--fg); }
+body.side-closed .workbench { grid-template-columns: 48px minmax(0, 1fr); }
+body.side-closed .sidebar { display: none; }
+body.side-closed .side-toggle { left: 47px; }
 .view { display: none; }
 .view.on { display: block; }
 .view-title { flex: none; height: 35px; padding: 0 12px 0 20px; display: flex; align-items: center; gap: 2px; font-size: 11px; color: var(--fg-muted); text-transform: uppercase; letter-spacing: .04em; }
@@ -258,6 +288,9 @@ button.sb:hover, .sb:hover { background: rgba(255, 255, 255, .12); color: var(--
     box-shadow: 4px 0 12px rgba(0, 0, 0, .45);
   }
   body:not(.side-open) .act.on { border-left-color: transparent; }
+  /* 좁은 화면: 탭은 겹쳐 뜬 사이드바가 열렸을 때만 그 오른쪽 면에, 아니면 활동 표시줄 옆에 */
+  .side-toggle, body.side-closed .side-toggle { left: 47px; }
+  body.side-open .side-toggle { left: 307px; }
   .titlebar { grid-template-columns: auto 1fr auto; }
 }
 

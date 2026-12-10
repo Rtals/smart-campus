@@ -413,6 +413,28 @@ const logs = new Map();       // device_id → [{ kind, t, text }]
 const termBodies = new Map(); // 지금 화면에 있는 칸: device_id → 로그 목록 element
 let logPaused = false;
 
+// 칸 높이가 바뀌어도(아래 패널을 끌어 줄이거나 늘릴 때) 맨 아래를 보고 있던 칸은 맨 아래에 붙어 있게 한다.
+// 위로 스크롤해 지난 줄을 보던 칸은 그 위치를 그대로 둔다 (VS Code 터미널과 같은 동작).
+// 판단 기준: 코드가 맨 아래로 붙인 위치(pinTop)에 그대로 있으면 "맨 아래를 보는 중"이다.
+// 스크롤 이벤트는 한 프레임 늦게 처리되는데, 패널을 빠르게 끌면 그 사이 칸이 또 줄어 있어서
+// 화면 크기로만 판단하면 맨 아래에 붙어 있었는데도 "위로 스크롤했다"로 잘못 보고 따라가기를 멈췄다.
+const stuck = new WeakMap();  // 로그 칸 element → 맨 아래를 보고 있는지 (없으면 true 로 본다)
+const pinTop = new WeakMap(); // 로그 칸 element → 코드가 마지막으로 맨 아래에 붙인 scrollTop
+const atBottom = (b) => b.scrollTop + b.clientHeight >= b.scrollHeight - 8;
+const isStuck = (b) => stuck.get(b) !== false;
+function pin(b) {
+  b.scrollTop = b.scrollHeight;
+  pinTop.set(b, b.scrollTop);
+  stuck.set(b, true);
+}
+function onPaneScroll(b) {
+  if (b.scrollTop === pinTop.get(b)) return;           // 코드가 붙인 위치 그대로 → 판단 유지
+  stuck.set(b, atBottom(b));                           // 사용자가 움직였을 때만 다시 판단
+}
+const paneResize = new ResizeObserver((entries) => {
+  for (const { target: b } of entries) if (isStuck(b)) pin(b);
+});
+
 function logLine(e) {
   return h("div", { class: `line ${e.kind}`, title: `${hhmmssms(e.t)}  ${e.text}` },
     h("span", { class: "time" }, hhmmss(e.t)),
@@ -427,15 +449,16 @@ function log(kind, deviceId, text) {
   if (buf.length > LOG_MAX) buf.shift();
   const box = termBodies.get(deviceId);
   if (!box || logPaused) return;
-  const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;   // 맨 아래를 보고 있을 때만 따라 내려간다
+  const stick = isStuck(box);                          // 맨 아래를 보고 있을 때만 따라 내려간다
   box.append(logLine(e));
   while (box.childElementCount > LOG_MAX) box.firstElementChild.remove();
-  if (stick) box.scrollTop = box.scrollHeight;
+  if (stick) pin(box);
 }
 
 /** 지금 열린 방의 기기 수만큼 터미널 칸을 만든다. */
 function renderTerminal() {
   const term = $("#term");
+  paneResize.disconnect();
   termBodies.clear();
   term.replaceChildren();
   $("#term-room").textContent = S.activeRoom ?? "—";
@@ -443,13 +466,15 @@ function renderTerminal() {
     dev.els.termDot = h("i", { class: "dot" });
     setDot(dev.els.termDot, dev.status);
     const body = h("div", { class: "pane-log" }, ...(logs.get(dev.device_id) || []).map(logLine));
+    body.addEventListener("scroll", () => onPaneScroll(body), { passive: true });
+    paneResize.observe(body);
     term.append(h("div", { class: "pane" },
       h("div", { class: "pane-head" }, dev.els.termDot, h("code", {}, dev.device_id),
         h("span", { class: "note" }, TYPE_NAME[dev.type] || dev.type)),
       body));
     termBodies.set(dev.device_id, body);
   }
-  requestAnimationFrame(() => termBodies.forEach((b) => { b.scrollTop = b.scrollHeight; }));
+  requestAnimationFrame(() => termBodies.forEach(pin));
 }
 
 $("#log-pause").addEventListener("click", (e) => {
@@ -470,8 +495,12 @@ const EDITOR_MIN = 160;       // 편집기는 최소 이만큼 남긴다
 const panel = $("#panel");
 const panelState = JSON.parse(localStorage.getItem("sc.panel") || "null") || { h: 168, collapsed: false };
 
+// 패널이 차지할 수 있는 최대 높이. 창이 작아지면(또는 큰 창에서 저장한 높이를 작은 창에서 열면) 패널이 아래로 밀려나
+// 최신 줄이 상태 표시줄 밑에 가려지므로, 실제 높이는 늘 이 값 안으로 줄인다 (저장한 높이는 그대로 두어 창이 커지면 돌아간다).
+const panelMaxH = () => Math.max(PANEL_MIN, $(".main").clientHeight - EDITOR_MIN);
+
 function applyPanel() {
-  panel.style.height = `${panelState.h}px`;
+  panel.style.height = `${Math.min(panelState.h, panelMaxH())}px`;
   panel.classList.toggle("collapsed", panelState.collapsed);
   const btn = $("#panel-toggle");
   btn.textContent = panelState.collapsed ? "⌃" : "⌄";
@@ -483,7 +512,7 @@ function applyPanel() {
 function togglePanel() {
   panelState.collapsed = !panelState.collapsed;
   applyPanel();
-  if (!panelState.collapsed) requestAnimationFrame(() => termBodies.forEach((b) => { b.scrollTop = b.scrollHeight; }));
+  if (!panelState.collapsed) requestAnimationFrame(() => termBodies.forEach(pin));
 }
 
 $("#panel-sash").addEventListener("pointerdown", (e) => {
@@ -494,7 +523,7 @@ $("#panel-sash").addEventListener("pointerdown", (e) => {
   document.body.classList.add("resizing");
   const startY = e.clientY;
   const startH = panelState.collapsed ? PANEL_HEAD : panel.offsetHeight;
-  const maxH = $(".main").clientHeight - EDITOR_MIN;
+  const maxH = panelMaxH();
   const prevH = panelState.h;                            // 끌어서 접으면, 다시 펼 때 이 높이로 돌아간다
   const move = (ev) => {
     const want = startH + (startY - ev.clientY);         // 위로 끌수록 커진다
@@ -515,6 +544,7 @@ $("#panel-head").addEventListener("dblclick", (e) => { if (!e.target.closest("bu
 $("#panel-toggle").addEventListener("click", togglePanel);
 $("#sb-term").addEventListener("click", togglePanel);
 applyPanel();
+new ResizeObserver(() => applyPanel()).observe($(".main"));   // 창 크기가 바뀌면 최대 높이를 다시 적용
 
 /** 좁은 칸에 맞춘 한 줄 요약 (따옴표 · 괄호 없이, 단위 포함) */
 function brief(r) {
@@ -871,6 +901,53 @@ $$(".act[data-view]").forEach((b) => b.addEventListener("click", () => {
   if (b.dataset.view === "control") loadCommands();      // 다른 manager 가 보낸 명령도 열 때마다 반영
 }));
 $(".main").addEventListener("pointerdown", () => setSide(false));      // 편집기를 누르면 겹친 사이드바를 닫는다
+
+// 스크롤바: 사용자가 직접 스크롤하는 동안에만 보이게 한다 (끝나고 0.8초 뒤 숨김).
+// 스크롤 이벤트 자체에 반응하면 로그 칸이 새 줄마다 맨 아래로 자동 스크롤할 때도 막대가 깜빡이므로,
+// 사용자 동작(휠 · 스크롤바 누르고 끌기 · 키보드)이 일어난 스크롤 영역에만 표시를 붙인다.
+const SCROLLERS = ".editor-body, .sidebar, .pane-log, .tabs";
+const scrollHide = new WeakMap();   // 스크롤 영역 → 숨김 타이머
+let barDrag = null;                 // 스크롤바를 누르고 끄는 중인 영역
+function showBar(el, ms = 800) {
+  if (!el) return;
+  el.classList.add("scrolling");
+  clearTimeout(scrollHide.get(el));
+  scrollHide.set(el, setTimeout(() => { if (barDrag !== el) el.classList.remove("scrolling"); }, ms));
+}
+document.addEventListener("wheel", (e) => showBar(e.target.closest?.(SCROLLERS)), { passive: true, capture: true });
+document.addEventListener("keydown", (e) => {
+  if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) showBar(document.activeElement?.closest?.(SCROLLERS));
+}, true);
+document.addEventListener("pointerdown", (e) => {
+  const el = e.target.closest?.(SCROLLERS);
+  // 스크롤바 위를 눌렀는지: 누른 곳이 내용 영역(clientWidth · clientHeight) 바깥이면 스크롤바다
+  if (!el || e.target !== el || (e.offsetX < el.clientWidth && e.offsetY < el.clientHeight)) return;
+  barDrag = el;
+  showBar(el);
+}, true);
+window.addEventListener("pointerup", () => { if (barDrag) { const el = barDrag; barDrag = null; showBar(el); } }, true);
+// (휠 관성 · 키 반복은 wheel · keydown 이 계속 들어와 표시가 이어진다. scroll 이벤트로는 연장하지 않는다 —
+//  imu 처럼 초당 여러 줄이 오는 칸은 자동 스크롤이 끊이지 않아 막대가 계속 남기 때문)
+
+// 사이드바 열고 닫는 탭 (« · »). 넓은 화면에서는 닫힌 상태를 기억해 두고, 좁은 화면에서는 겹쳐 뜬 사이드바를 열고 닫는다.
+const sideToggle = $("#side-toggle");
+const syncSideToggle = () => {
+  const open = narrow.matches ? document.body.classList.contains("side-open") : !document.body.classList.contains("side-closed");
+  $("#side-tab").textContent = open ? "«" : "»";
+  sideToggle.title = open ? "사이드바 닫기" : "사이드바 열기";
+};
+const setSideClosed = (closed) => {
+  document.body.classList.toggle("side-closed", closed);
+  localStorage.setItem("sc.sideClosed", closed ? "1" : "0");
+};
+sideToggle.addEventListener("click", () => {
+  if (narrow.matches) setSide(!document.body.classList.contains("side-open"));
+  else setSideClosed(!document.body.classList.contains("side-closed"));
+});
+new MutationObserver(syncSideToggle).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+narrow.addEventListener("change", syncSideToggle);
+setSideClosed(localStorage.getItem("sc.sideClosed") === "1");
+syncSideToggle();
 narrow.addEventListener("change", () => setSide(false));
 new ResizeObserver(() => redrawVisible()).observe($("#editor-body"));
 
