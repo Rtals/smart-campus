@@ -4,10 +4,7 @@
 
 센서 시뮬레이터(sensor-sim)가 MQTT로 보내는 측정값을 FastAPI 앱 하나가 받아 **수집 · 검증 · 저장 · 상태 판정 · 경보 · 환기장치 제어**까지 처리하고, 같은 포트(8000)로 REST API · SSE · 대시보드 화면을 내보낸다.
 
-```
-sensor-sim ──MQTT(계정 sim)──▶ mosquitto ◀──MQTT(계정 bridge)── app (FastAPI + SQLite) ◀──HTTP·SSE(JWT)── 브라우저
-  (기기 12대)                  (익명 거부 · ACL)                    호스트 포트 8000 하나만 공개
-```
+![시스템 구성도](docs/architecture.png)
 
 ## 1. 필요한 것
 
@@ -104,6 +101,7 @@ compose.yaml        mosquitto · sim · app 세 서비스, 호스트 포트는 a
 sim.yaml            시뮬레이터 설정 (학번 · 방 3개 · 기기 12대)
 grading.json        자동 채점 설정 (앱 계정 · MQTT 채점 계정)
 .env.example        비밀번호 예시 (.env 는 커밋하지 않음)
+docs/               README 그림 (시스템 구성도)
 mosquitto/          브로커 설정 — 익명 거부, 계정별 ACL, 시작 때 계정 파일을 만드는 entrypoint.sh
 sensor-sim/         키트의 시뮬레이터 (수정 없음)
 app/
