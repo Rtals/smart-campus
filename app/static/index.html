@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Smart Campus</title>
-  <link rel="stylesheet" href="css/app.css?v=6">
+  <link rel="stylesheet" href="css/app.css?v=7">
 </head>
 <body>
 
@@ -14,7 +14,7 @@
   <img class="login-bg" src="img/campus.svg?v=17" alt="" aria-hidden="true">
   <!-- novalidate: 브라우저 기본 말풍선 대신 입력칸 바로 아래에 빨간 문구로 알려 준다 -->
   <form class="login-box" id="login-form" autocomplete="on" novalidate>
-    <div class="login-brand"><span class="logo">&gt;_</span>Smart Campus</div>
+    <div class="login-brand"><img class="logo" src="img/logo.png" alt="">Smart Campus</div>
     <p class="note">스마트 캠퍼스 IoT 대시보드에 로그인하세요.</p>
     <div class="field">
       <label for="login-user">사용자 이름</label>
@@ -33,7 +33,7 @@
 
 <!-- ① 제목 표시줄 -->
 <header class="titlebar">
-  <div class="brand"><span class="logo">&gt;_</span><span>Smart Campus</span></div>
+  <div class="brand"><img class="logo" src="img/logo.png" alt=""><span>Smart Campus</span></div>
   <div class="command-center">
     <svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
     <span id="cc-text">smart-campus</span>
@@ -135,6 +135,6 @@
 
 <!-- ?v=2: Cache-Control 을 붙이기 전에 브라우저가 저장해 둔 예전 JS · CSS 를 피하려고 주소를 한 번 바꿨다.
      이제 서버가 no-cache 를 보내므로, 파일을 고쳐도 이 숫자를 다시 올릴 필요는 없다. -->
-<script type="module" src="js/app.js?v=3"></script>
+<script type="module" src="js/app.js?v=4"></script>
 </body>
 </html>

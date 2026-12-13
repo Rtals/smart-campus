@@ -62,7 +62,8 @@ code { font: 12px var(--mono); color: var(--var); }
   padding: 0 10px; background: var(--chrome); border-bottom: 1px solid var(--border); user-select: none;
 }
 .brand { display: flex; align-items: center; gap: 8px; color: var(--fg); }
-.logo { width: 18px; height: 18px; border-radius: 3px; background: var(--accent); color: #fff; font: 700 9px/18px var(--mono); text-align: center; }
+/* 로고: 구름에 기기가 매달린 그림 (img/logo.png) */
+.logo { width: 20px; height: 20px; flex: none; object-fit: contain; }
 .command-center {
   height: 24px; display: flex; align-items: center; justify-content: center; gap: 6px;
   background: #222; border: 1px solid var(--input-border); border-radius: 6px; color: var(--fg-muted); font-size: 12px;
@@ -335,7 +336,7 @@ button.sb:hover, .sb:hover { background: rgba(255, 255, 255, .12); color: var(--
   box-shadow: 0 8px 32px rgba(0, 0, 0, .35);
 }
 .login-brand { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 600; color: #e7e7e7; }
-.login-brand .logo { width: 26px; height: 26px; font-size: 11px; line-height: 26px; }
+.login-brand .logo { width: 30px; height: 30px; }
 .login-box p { margin: 0; }
 .login-box .note { font-size: 12.5px; }
 .login-box .field { display: grid; gap: 5px; }

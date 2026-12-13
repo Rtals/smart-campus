@@ -990,7 +990,8 @@ async function boot() {
     return;
   }
   $("#login").hidden = true;
-  $("#user").textContent = `${S.me.username} · ${S.me.role}`;
+  $("#user").textContent = S.me.username;                 // 이름 한 단어만, 역할은 마우스를 올리면
+  $("#user").title = `역할: ${S.me.role}`;
   document.body.classList.add(`role-${S.me.role}`);
   if (!isManager()) $$('[data-view="control"]').forEach((el) => el.remove());   // 아이콘 · 사이드바 칸 모두
 
