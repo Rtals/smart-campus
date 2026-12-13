@@ -4,17 +4,28 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Smart Campus</title>
-  <link rel="stylesheet" href="css/app.css?v=2">
+  <link rel="stylesheet" href="css/app.css?v=6">
 </head>
 <body>
 
 <!-- 로그인 (토큰이 없거나 만료되면 보인다) -->
 <div class="login" id="login" hidden>
-  <form class="login-box" id="login-form" autocomplete="on">
+  <!-- 배경: 아이소메트릭 지도 — 지도의 x·y 축 바둑판 칸마다 흰 선으로 그린 IoT 기기 (선 위로 메시지가 오가는 애니메이션은 SVG 안에 있다) -->
+  <img class="login-bg" src="img/campus.svg?v=17" alt="" aria-hidden="true">
+  <!-- novalidate: 브라우저 기본 말풍선 대신 입력칸 바로 아래에 빨간 문구로 알려 준다 -->
+  <form class="login-box" id="login-form" autocomplete="on" novalidate>
     <div class="login-brand"><span class="logo">&gt;_</span>Smart Campus</div>
     <p class="note">스마트 캠퍼스 IoT 대시보드에 로그인하세요.</p>
-    <label>사용자 이름<input id="login-user" name="username" autocomplete="username" required></label>
-    <label>비밀번호<input id="login-pass" name="password" type="password" autocomplete="current-password" required></label>
+    <div class="field">
+      <label for="login-user">사용자 이름</label>
+      <input id="login-user" name="username" autocomplete="username" required aria-describedby="login-user-err">
+      <div class="field-error" id="login-user-err"></div>
+    </div>
+    <div class="field">
+      <label for="login-pass">비밀번호</label>
+      <input id="login-pass" name="password" type="password" autocomplete="current-password" required aria-describedby="login-pass-err">
+      <div class="field-error" id="login-pass-err"></div>
+    </div>
     <div class="login-error" id="login-error" role="alert"></div>
     <button class="button primary" id="login-btn" type="submit">로그인</button>
   </form>
@@ -124,6 +135,6 @@
 
 <!-- ?v=2: Cache-Control 을 붙이기 전에 브라우저가 저장해 둔 예전 JS · CSS 를 피하려고 주소를 한 번 바꿨다.
      이제 서버가 no-cache 를 보내므로, 파일을 고쳐도 이 숫자를 다시 올릴 필요는 없다. -->
-<script type="module" src="js/app.js?v=2"></script>
+<script type="module" src="js/app.js?v=3"></script>
 </body>
 </html>

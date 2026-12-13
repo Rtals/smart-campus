@@ -325,19 +325,38 @@ button.sb:hover, .sb:hover { background: rgba(255, 255, 255, .12); color: var(--
 .tree .dev.alerting code { color: var(--err); }        /* 점은 상태 색 그대로, 이름만 빨갛게 */
 
 /* 로그인 */
-.login { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; background: var(--editor); }
+.login { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; background: var(--editor); overflow: hidden; }
+.login-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; user-select: none; }
+/* 살짝 반투명: 뒤의 격자가 은은하게 비쳐 보이되 글자는 또렷하게 */
 .login-box {
-  width: 340px; display: grid; gap: 12px; padding: 28px; border: 1px solid var(--border); border-radius: 6px;
-  background: var(--chrome); box-shadow: 0 0 8px 2px rgba(0, 0, 0, .36);
+  position: relative; width: 380px; display: grid; gap: 14px; padding: 34px 32px 32px;
+  border: 1px solid rgba(255, 255, 255, .14); border-radius: 10px;
+  background: rgba(24, 24, 24, .75); backdrop-filter: blur(.5px); -webkit-backdrop-filter: blur(.5px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, .35);
 }
-.login-brand { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; color: #e7e7e7; }
-.login-brand .logo { width: 24px; height: 24px; font-size: 11px; line-height: 24px; }
+.login-brand { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 600; color: #e7e7e7; }
+.login-brand .logo { width: 26px; height: 26px; font-size: 11px; line-height: 26px; }
 .login-box p { margin: 0; }
-.login-box label { display: grid; gap: 4px; font-size: 12px; color: var(--fg-muted); }
+.login-box .note { font-size: 12.5px; }
+.login-box .field { display: grid; gap: 5px; }
+.login-box label { font-size: 12px; color: var(--fg-muted); }
 .login-box input {
-  height: 28px; padding: 0 8px; font: 13px var(--ui); color: var(--fg);
-  background: var(--input); border: 1px solid var(--input-border); border-radius: 2px; outline: none;
+  height: 34px; padding: 0 10px; font: 13px var(--ui); color: var(--fg);
+  background: rgba(49, 49, 49, .7); border: 1px solid var(--input-border); border-radius: 3px; outline: none;
+  transition: border-color .12s, box-shadow .12s;
 }
 .login-box input:focus { border-color: var(--accent); }
-.login-box .button { height: 30px; }
-.login-error { min-height: 16px; font-size: 12px; color: var(--err); }
+/* 비어 있는 칸: 빨간 테두리 + 바로 아래 빨간 문구 (앞에 ! 동그라미) */
+.login-box input.invalid { border-color: var(--err); box-shadow: 0 0 0 1px rgba(241, 76, 76, .35); }
+.field-error, .login-error {
+  display: flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; color: var(--err);
+  animation: err-in .16s ease-out;
+}
+.field-error:empty, .login-error:empty { display: none; }
+.field-error::before, .login-error::before {
+  content: "!"; flex: none; width: 14px; height: 14px; border-radius: 50%;
+  background: var(--err); color: #1f1f1f; font: 700 10px/14px var(--ui); text-align: center;
+}
+@keyframes err-in { from { opacity: 0; transform: translateY(-3px); } }
+@media (prefers-reduced-motion: reduce) { .field-error, .login-error { animation: none; } }
+.login-box .button { height: 36px; margin-top: 4px; font-size: 13px; }

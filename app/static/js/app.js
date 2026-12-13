@@ -98,11 +98,26 @@ function showLogin(msg = "") {
   $("#login-user").focus();
 }
 
+// 입력칸 바로 아래 빨간 문구 (msg 가 비면 지운다)
+function fieldError(input, msg) {
+  $(`#${input.id}-err`).textContent = msg;
+  input.classList.toggle("invalid", !!msg);
+  input.setAttribute("aria-invalid", msg ? "true" : "false");
+}
+for (const id of ["#login-user", "#login-pass"]) {
+  $(id).addEventListener("input", (e) => { if (e.target.value) fieldError(e.target, ""); });
+}
+
 $("#login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const user = $("#login-user"), pass = $("#login-pass");
+  fieldError(user, user.value.trim() ? "" : "사용자 이름을 입력하세요.");
+  fieldError(pass, pass.value ? "" : "비밀번호를 입력하세요.");
+  $("#login-error").textContent = "";
+  const empty = [user, pass].find((el) => el.classList.contains("invalid"));
+  if (empty) { empty.focus(); return; }
   const btn = $("#login-btn");
   btn.disabled = true;
-  $("#login-error").textContent = "";
   try {
     const ok = await api.login($("#login-user").value.trim(), $("#login-pass").value);
     if (!ok) { $("#login-error").textContent = "사용자 이름 또는 비밀번호가 맞지 않습니다."; return; }
