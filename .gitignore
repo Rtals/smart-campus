@@ -1,6 +1,8 @@
 # 저장소 루트에 .gitignore 로 복사
 .env
-grade-report/
+# 채점 리포트 폴더는 막되, 제출 직전에 돌린 report.md 는 저장소에 넣는다 (제출 안내 ①)
+grade-report/*
+!grade-report/report.md
 .grader-override.yaml
 __pycache__/
 *.pyc
